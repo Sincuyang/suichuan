@@ -2,6 +2,13 @@
 
 随传是一个局域网设备间投递工具。第一阶段覆盖 Android 手机、Android 平板和 Windows 电脑：同一 Wi-Fi 下自动发现设备，配对后加密发送文字、图片、视频和任意文件。
 
+## 立即下载
+
+- **vivo / Android 手机和平板（推荐）**：[下载 arm64 APK](https://github.com/Sincuyang/suichuan/releases/download/v1.0.0/suichuan-android-arm64-v1.0.0.apk)
+- **Windows 电脑**：[下载 Windows x64 发布包](https://github.com/Sincuyang/suichuan/releases/download/v1.0.0/suichuan-windows-x64-v1.0.0.zip)
+- **较旧的 32 位 Android 设备**：[下载 armv7 APK](https://github.com/Sincuyang/suichuan/releases/download/v1.0.0/suichuan-android-armv7-v1.0.0.apk)
+- [查看 v1.0.0 发布说明](https://github.com/Sincuyang/suichuan/releases/tag/v1.0.0)
+
 ## 已实现
 
 - UDP 广播与组播局域网发现，设备上线、离线和配对窗口实时更新。
