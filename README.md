@@ -4,10 +4,10 @@
 
 ## 立即下载
 
-- **vivo / Android 手机和平板（推荐）**：[下载 v1.1.0 arm64 APK](https://github.com/Sincuyang/suichuan/releases/download/v1.1.0/suichuan-android-arm64-v1.1.0.apk)
-- **Windows 电脑**：[下载 v1.1.0 Windows x64 发布包](https://github.com/Sincuyang/suichuan/releases/download/v1.1.0/suichuan-windows-x64-v1.1.0.zip)
-- **较旧的 32 位 Android 设备**：[下载 v1.1.0 armv7 APK](https://github.com/Sincuyang/suichuan/releases/download/v1.1.0/suichuan-android-armv7-v1.1.0.apk)
-- [查看 v1.1.0 发布说明](https://github.com/Sincuyang/suichuan/releases/tag/v1.1.0)
+- **vivo / Android 手机和平板（推荐）**：[下载 v1.2.0 arm64 APK](https://github.com/Sincuyang/suichuan/releases/download/v1.2.0/suichuan-android-arm64-v1.2.0.apk)
+- **Windows 电脑**：[下载 v1.2.0 Windows x64 发布包](https://github.com/Sincuyang/suichuan/releases/download/v1.2.0/suichuan-windows-x64-v1.2.0.zip)
+- **较旧的 32 位 Android 设备**：[下载 v1.2.0 armv7 APK](https://github.com/Sincuyang/suichuan/releases/download/v1.2.0/suichuan-android-armv7-v1.2.0.apk)
+- [查看 v1.2.0 发布说明](https://github.com/Sincuyang/suichuan/releases/tag/v1.2.0)
 
 > 校园网跨网络传输需要先部署本项目提供的公网中转服务。部署后，在 App 顶部点击“公网中转”，填写 `wss://你的中转域名`。没有配置中转地址时，App 仍使用局域网直连。
 
@@ -36,10 +36,19 @@
 - 支持置顶、1/7/30 天自动清理、批量移出和彻底删除。
 - 传输记录支持按类型、时间、方向和关键词管理，复制文字、打开文件及存入备传池。
 
+### 多设备与文件夹
+
+- 可同时勾选多台在线设备，文字和文件按顺序逐台加密分发。
+- 每次分发都生成独立的传输记录、进度和完成确认。
+- 可将完整文件夹流式打包为 ZIP，保留根目录和内部目录结构。
+- Android 使用系统文件夹授权读取，不申请广泛存储权限；不会跟随符号链接。
+- 临时 ZIP 草稿在全部发送成功后自动清理，失败时保留以便重试。
+
 详细设计：
 
 - [第一阶段：局域网传输与备传池](docs/PHASE-1.md)
 - [第二阶段：公网加密中转](docs/PHASE-2.md)
+- [第三阶段：多设备与文件夹](docs/PHASE-3.md)
 - [中转服务部署说明](relay/README.md)
 
 ## 部署公网中转
@@ -109,15 +118,15 @@ Set-Location relay
 & 'D:\Personalsoftwareinstall\go\bin\go.exe' vet ./...
 ```
 
-Flutter 测试覆盖局域网配对、文字、700 KB 分块文件和暂停恢复；公网中转测试覆盖跨网络配对、文字、720 KB 文件、暂停、模拟发送端断线、自动重连和续传。Go 测试覆盖设备凭据、在线广播、控制消息和二进制密文转发。
+Flutter 测试覆盖局域网配对、文字、700 KB 分块文件和暂停恢复；公网中转测试覆盖跨网络配对、文字、720 KB 文件、暂停、模拟发送端断线、自动重连和续传；文件夹测试验证中文目录、相对路径、二进制内容和流式打包进度。Go 测试覆盖设备凭据、在线广播、控制消息和二进制密文转发。
 
 ## 构建产物
 
-- `dist/android/suichuan-android-arm64-v1.1.0.apk`
-- `dist/android/suichuan-android-armv7-v1.1.0.apk`
-- `dist/android/suichuan-android-x86_64-v1.1.0.apk`
+- `dist/android/suichuan-android-arm64-v1.2.0.apk`
+- `dist/android/suichuan-android-armv7-v1.2.0.apk`
+- `dist/android/suichuan-android-x86_64-v1.2.0.apk`
 - `dist/windows/suichuan/suichuan.exe`
-- `dist/suichuan-windows-x64-v1.1.0.zip`
+- `dist/suichuan-windows-x64-v1.2.0.zip`
 - `dist/relay/`：Windows 与 Linux 中转服务端
 - `dist/SHA256SUMS.txt`：构建产物校验值
 

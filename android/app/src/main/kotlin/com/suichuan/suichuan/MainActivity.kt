@@ -2,6 +2,7 @@ package com.suichuan.suichuan
 
 import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -40,6 +41,35 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 else -> result.notImplemented()
+            }
+        }
+        val folderChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "suichuan/folder",
+        )
+        folderChannel.setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
+            if (call.method == "stageDirectory") {
+                val uri = call.argument<String>("uri")?.let(Uri::parse)
+                if (uri == null) {
+                    result.error("invalid_uri", "缺少文件夹地址", null)
+                    return@setMethodCallHandler
+                }
+                Thread {
+                    try {
+                        val staged = stageDirectory(uri)
+                        runOnUiThread { result.success(staged) }
+                    } catch (error: Throwable) {
+                        runOnUiThread {
+                            result.error(
+                                "stage_failed",
+                                "无法读取所选文件夹：${error.message ?: "未知错误"}",
+                                null,
+                            )
+                        }
+                    }
+                }.start()
+            } else {
+                result.notImplemented()
             }
         }
         captureIntent(intent, isInitial = true)
@@ -164,6 +194,95 @@ class MainActivity : FlutterActivity() {
             .trim()
             .trimEnd('.')
         return (if (cleaned.isEmpty()) "shared_file" else cleaned).take(120)
+    }
+
+    private fun stageDirectory(treeUri: Uri): Map<String, Any> {
+        val rootDocumentId = DocumentsContract.getTreeDocumentId(treeUri)
+        val rootUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocumentId)
+        var rootName = "文件夹"
+        contentResolver.query(
+            rootUri,
+            arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val column = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                if (column >= 0) {
+                    cursor.getString(column)?.let { rootName = it }
+                }
+            }
+        }
+        val base = File(cacheDir, "folder_stage/${UUID.randomUUID()}")
+        val destination = File(base, sanitizeName(rootName))
+        if (!destination.mkdirs() && !destination.isDirectory) {
+            throw IllegalStateException("无法创建临时目录")
+        }
+        copyDocumentTree(treeUri, rootDocumentId, destination)
+        return mapOf(
+            "path" to destination.absolutePath,
+            "name" to rootName,
+        )
+    }
+
+    private fun copyDocumentTree(treeUri: Uri, parentDocumentId: String, destination: File) {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+            treeUri,
+            parentDocumentId,
+        )
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            while (cursor.moveToNext()) {
+                val documentId = cursor.getString(idColumn)
+                val safeName = sanitizeName(cursor.getString(nameColumn) ?: "file")
+                val mimeType = cursor.getString(mimeColumn)
+                val target = uniqueChild(destination, safeName)
+                if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    if (!target.mkdirs() && !target.isDirectory) {
+                        throw IllegalStateException("无法创建子文件夹")
+                    }
+                    copyDocumentTree(treeUri, documentId, target)
+                } else {
+                    val documentUri = DocumentsContract.buildDocumentUriUsingTree(
+                        treeUri,
+                        documentId,
+                    )
+                    contentResolver.openInputStream(documentUri)?.use { input ->
+                        FileOutputStream(target).use { output ->
+                            val buffer = ByteArray(256 * 1024)
+                            while (true) {
+                                val count = input.read(buffer)
+                                if (count < 0) break
+                                output.write(buffer, 0, count)
+                            }
+                            output.flush()
+                        }
+                    } ?: throw IllegalStateException("无法读取文件 $safeName")
+                }
+            }
+        }
+    }
+
+    private fun uniqueChild(directory: File, name: String): File {
+        var candidate = File(directory, name)
+        if (!candidate.exists()) return candidate
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val extension = if (dot > 0) name.substring(dot) else ""
+        var counter = 1
+        while (candidate.exists()) {
+            candidate = File(directory, "$stem ($counter)$extension")
+            counter++
+        }
+        return candidate
     }
 
     private fun deliver(payload: Map<String, Any?>, isInitial: Boolean) {

@@ -9,6 +9,8 @@ import 'package:path_provider/path_provider.dart';
 
 import 'crypto_service.dart';
 import 'discovery_service.dart';
+import 'folder_archive.dart';
+import 'folder_picker.dart';
 import 'models.dart';
 import 'pairing.dart';
 import 'persistent_store.dart';
@@ -23,6 +25,8 @@ class DraftFile {
     required this.name,
     required this.size,
     required this.kind,
+    this.isFolderArchive = false,
+    this.isTemporary = false,
   });
 
   final String id;
@@ -30,6 +34,8 @@ class DraftFile {
   final String name;
   final int size;
   final TransferKind kind;
+  final bool isFolderArchive;
+  final bool isTemporary;
 }
 
 class AppController extends ChangeNotifier {
@@ -53,14 +59,20 @@ class AppController extends ChangeNotifier {
   final Map<String, TransferJob> _jobs = {};
   final List<DraftFile> _draftFiles = [];
   String _composerText = '';
-  String? _selectedPeerId;
+  final Set<String> _selectedPeerIds = {};
   Directory? _poolDirectory;
   int _attentionCounter = 0;
+  bool _preparingFolder = false;
+  double _folderProgress = 0;
 
   bool get initialized => _initialized;
   String? get initializationError => _initializationError;
   String get composerText => _composerText;
-  String? get selectedPeerId => _selectedPeerId;
+  String? get selectedPeerId =>
+      _selectedPeerIds.length == 1 ? _selectedPeerIds.first : null;
+  Set<String> get selectedPeerIds => Set.unmodifiable(_selectedPeerIds);
+  bool get preparingFolder => _preparingFolder;
+  double get folderProgress => _folderProgress;
   int get attentionCounter => _attentionCounter;
   List<DraftFile> get draftFiles => List.unmodifiable(_draftFiles);
   PairingSession? get currentPairing {
@@ -116,7 +128,9 @@ class AppController extends ChangeNotifier {
     )..addListener(_relayChanged);
     _relay = relay;
     unawaited(relay.configure(store.relayUrl));
-    _selectedPeerId ??= store.defaultPeerId;
+    if (_selectedPeerIds.isEmpty && store.defaultPeerId != null) {
+      _selectedPeerIds.add(store.defaultPeerId!);
+    }
     _pruneTimer = Timer.periodic(
       const Duration(seconds: 3),
       (_) => _pruneDevices(),
@@ -231,7 +245,29 @@ class AppController extends ChangeNotifier {
   }
 
   void selectPeer(String? id) {
-    _selectedPeerId = id;
+    if (id == null) {
+      _selectedPeerIds.clear();
+    } else if (_selectedPeerIds.contains(id)) {
+      _selectedPeerIds.remove(id);
+    } else {
+      _selectedPeerIds.add(id);
+    }
+    if (!_disposed) notifyListeners();
+  }
+
+  void selectOnlyPeer(String? id) {
+    _selectedPeerIds.clear();
+    if (id != null) _selectedPeerIds.add(id);
+    if (!_disposed) notifyListeners();
+  }
+
+  void selectAllOnlinePaired() {
+    final selectable = discoveredDevices
+        .where((device) => store.peerById(device.id) != null)
+        .map((device) => device.id);
+    _selectedPeerIds
+      ..clear()
+      ..addAll(selectable);
     if (!_disposed) notifyListeners();
   }
 
@@ -401,7 +437,7 @@ class AppController extends ChangeNotifier {
           lastSeen: DateTime.now(),
         ),
       );
-      selectPeer(paired.id);
+      selectOnlyPeer(paired.id);
       if (store.defaultPeerId == null) {
         await store.setDefaultPeer(paired.id);
       }
@@ -465,10 +501,63 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  Future<String?> pickFolder() async {
+    if (_preparingFolder) return null;
+    StagedFolder? staged;
+    try {
+      staged = await FolderPickerBridge.pick();
+      if (staged == null) return null;
+      final folderName = staged.name.trim();
+      if (folderName.isEmpty) return '无法识别所选文件夹';
+      _preparingFolder = true;
+      _folderProgress = 0;
+      if (!_disposed) notifyListeners();
+      final temp = await getTemporaryDirectory();
+      final output = File(
+        p.join(temp.path, 'suichuan_folder_${crypto.randomHex(8)}.zip'),
+      );
+      await FolderArchive.create(
+        source: staged.directory,
+        destination: output,
+        onProgress: (value) {
+          _folderProgress = value.clamp(0, 1);
+          if (!_disposed) notifyListeners();
+        },
+      );
+      final archiveName = folderName.toLowerCase().endsWith('.zip')
+          ? folderName
+          : '$folderName.zip';
+      await addDraftFile(
+        path: output.path,
+        name: archiveName,
+        size: await output.length(),
+        isFolderArchive: true,
+        isTemporary: true,
+      );
+      return null;
+    } catch (_) {
+      return '无法打包所选文件夹，请检查存储空间或文件夹权限';
+    } finally {
+      if (_preparingFolder) {
+        _preparingFolder = false;
+        _folderProgress = 0;
+        if (!_disposed) notifyListeners();
+      }
+      if (staged?.cleanupPath != null) {
+        try {
+          final cleanup = Directory(staged!.cleanupPath!);
+          if (await cleanup.exists()) await cleanup.delete(recursive: true);
+        } catch (_) {}
+      }
+    }
+  }
+
   Future<void> addDraftFile({
     required String path,
     required String name,
     required int size,
+    bool isFolderArchive = false,
+    bool isTemporary = false,
   }) async {
     if (_draftFiles.any((item) => item.path == path)) return;
     _draftFiles.add(
@@ -478,19 +567,35 @@ class AppController extends ChangeNotifier {
         name: name,
         size: size,
         kind: _kindFromName(name, mimeType: null),
+        isFolderArchive: isFolderArchive,
+        isTemporary: isTemporary,
       ),
     );
     if (!_disposed) notifyListeners();
   }
 
   void removeDraftFile(String id) {
+    final matches = _draftFiles.where((item) => item.id == id).toList();
     _draftFiles.removeWhere((item) => item.id == id);
+    for (final draft in matches) {
+      if (draft.isTemporary) unawaited(_deleteFileQuietly(draft.path));
+    }
     if (!_disposed) notifyListeners();
   }
 
   void clearDraftFiles() {
+    for (final draft in _draftFiles) {
+      if (draft.isTemporary) unawaited(_deleteFileQuietly(draft.path));
+    }
     _draftFiles.clear();
     if (!_disposed) notifyListeners();
+  }
+
+  Future<void> _deleteFileQuietly(String path) async {
+    try {
+      final file = File(path);
+      if (await file.exists()) await file.delete();
+    } catch (_) {}
   }
 
   Future<void> acceptSharedPayload({
@@ -619,18 +724,57 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<String?> sendDraftFilesTo(String peerId) async {
-    if (_draftFiles.isEmpty) return '请先选择文件';
-    final files = List<DraftFile>.from(_draftFiles);
+  Future<String?> sendTextToTargets(
+    Iterable<String> peerIds,
+    String text,
+  ) async {
+    final targets = peerIds.toSet().toList();
+    if (targets.isEmpty) return '请先选择至少一台在线设备';
     String? firstError;
-    for (final draft in files) {
-      final error = await sendFileTo(peerId, draft);
+    for (final peerId in targets) {
+      final error = await sendTextTo(peerId, text);
       firstError ??= error;
     }
     return firstError;
   }
 
-  Future<String?> sendFileTo(String peerId, DraftFile draft) async {
+  Future<String?> sendDraftFilesTo(String peerId) async {
+    return sendDraftFilesToTargets({peerId});
+  }
+
+  Future<String?> sendDraftFilesToTargets(
+    Iterable<String> peerIds,
+  ) async {
+    if (_draftFiles.isEmpty) return '请先选择文件';
+    final targets = peerIds.toSet().toList();
+    if (targets.isEmpty) return '请先选择至少一台在线设备';
+    final files = List<DraftFile>.from(_draftFiles);
+    String? firstError;
+    for (final draft in files) {
+      var allTargetsSucceeded = true;
+      for (final peerId in targets) {
+        final error = await sendFileTo(
+          peerId,
+          draft,
+          keepDraft: true,
+        );
+        if (error != null) {
+          allTargetsSucceeded = false;
+          firstError ??= error;
+        }
+      }
+      if (allTargetsSucceeded) {
+        _discardDraft(draft.id);
+      }
+    }
+    return firstError;
+  }
+
+  Future<String?> sendFileTo(
+    String peerId,
+    DraftFile draft, {
+    bool keepDraft = false,
+  }) async {
     final peer = onlinePeer(peerId);
     if (peer == null) return '目标设备不在线';
     final id = crypto.randomHex(16);
@@ -707,15 +851,14 @@ class AppController extends ChangeNotifier {
           completedAt: DateTime.now(),
         ),
       );
-      _draftFiles.removeWhere((item) => item.id == draft.id);
-      notifyListeners();
+      if (!keepDraft) _discardDraft(draft.id);
       return null;
     } on TransferCancelled {
       final record = store.recordById(id)!;
       store.upsertRecord(
         record.copyWith(status: TransferStatus.cancelled, error: '已取消'),
       );
-      _draftFiles.removeWhere((item) => item.id == draft.id);
+      if (!keepDraft) _discardDraft(draft.id);
       return null;
     } catch (error) {
       final record = store.recordById(id)!;
@@ -729,6 +872,15 @@ class AppController extends ChangeNotifier {
     } finally {
       _jobs.remove(id);
     }
+  }
+
+  void _discardDraft(String id) {
+    final matches = _draftFiles.where((item) => item.id == id).toList();
+    _draftFiles.removeWhere((item) => item.id == id);
+    for (final draft in matches) {
+      if (draft.isTemporary) unawaited(_deleteFileQuietly(draft.path));
+    }
+    if (!_disposed) notifyListeners();
   }
 
   void pauseTransfer(String id) {

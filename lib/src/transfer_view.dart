@@ -355,7 +355,7 @@ class _TransferViewState extends State<TransferView> {
                   device: device,
                   paired: controller.store.peerById(device.id) != null,
                   relayOnly: controller.isRelayOnly(device.id),
-                  selected: controller.selectedPeerId == device.id &&
+                  selected: controller.selectedPeerIds.contains(device.id) &&
                       controller.store.peerById(device.id) != null,
                   isDefault: controller.store.defaultPeerId == device.id,
                   onTap: () => _deviceTap(device),
@@ -365,7 +365,7 @@ class _TransferViewState extends State<TransferView> {
                       await controller.store.setDefaultPeer(null);
                     } else {
                       await controller.store.setDefaultPeer(device.id);
-                      controller.selectPeer(device.id);
+                      controller.selectOnlyPeer(device.id);
                     }
                   },
                 ),
@@ -652,10 +652,11 @@ class _TransferViewState extends State<TransferView> {
   }
 
   Widget _buildComposer() {
-    final selectedId = controller.selectedPeerId;
-    final selected = selectedId == null
-        ? null
-        : controller.onlinePeer(selectedId);
+    final selectedTargets = controller.selectedPeerIds
+        .map(controller.onlinePeer)
+        .whereType<TrustedPeer>()
+        .toList();
+    final selected = selectedTargets.isEmpty ? null : selectedTargets.first;
     final defaultPeer = controller.store.defaultPeerId == null
         ? null
         : controller.store.peerById(controller.store.defaultPeerId!);
@@ -664,17 +665,40 @@ class _TransferViewState extends State<TransferView> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
-            '发送内容',
-            style: TextStyle(
-              color: Colors.white,
-              fontSize: 20,
-              fontWeight: FontWeight.w800,
-            ),
+          Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  '发送内容',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 20,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              if (controller.discoveredDevices
+                      .where(
+                        (device) =>
+                            controller.store.peerById(device.id) != null,
+                      )
+                      .length >
+                  1)
+                TextButton(
+                  style: TextButton.styleFrom(
+                    foregroundColor: const Color(0xFF8CE3D5),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: controller.selectAllOnlinePaired,
+                  child: const Text('全选在线'),
+                ),
+            ],
           ),
           const SizedBox(height: 12),
           InkWell(
-            onTap: selected == null ? null : () => controller.selectPeer(null),
+            onTap: selectedTargets.isEmpty
+                ? null
+                : () => controller.selectOnlyPeer(null),
             borderRadius: BorderRadius.circular(14),
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
@@ -685,25 +709,33 @@ class _TransferViewState extends State<TransferView> {
               child: Row(
                 children: [
                   Icon(
-                    selected == null
+                    selectedTargets.isEmpty
                         ? Icons.touch_app_outlined
-                        : platformIcon(selected.platform),
-                    color: selected == null ? Colors.white70 : const Color(0xFF8CE3D5),
+                        : selectedTargets.length > 1
+                            ? Icons.devices_rounded
+                            : platformIcon(selected!.platform),
+                    color: selectedTargets.isEmpty
+                        ? Colors.white70
+                        : const Color(0xFF8CE3D5),
                     size: 19,
                   ),
                   const SizedBox(width: 9),
                   Expanded(
                     child: Text(
-                      selected == null
-                          ? '先在左侧点选一台在线设备'
-                          : '发送到 ${selected.name}',
+                      selectedTargets.isEmpty
+                          ? '先在左侧点选在线设备，可多选'
+                          : selectedTargets.length == 1
+                              ? '发送到 ${selected!.name}'
+                              : '依次发送到 ${selectedTargets.map((item) => item.name).join('、')}',
                       style: TextStyle(
-                        color: selected == null ? Colors.white70 : Colors.white,
+                        color: selectedTargets.isEmpty
+                            ? Colors.white70
+                            : Colors.white,
                         fontWeight: FontWeight.w700,
                       ),
                     ),
                   ),
-                  if (selected != null)
+                  if (selectedTargets.isNotEmpty)
                     const Icon(Icons.close_rounded, color: Colors.white54, size: 18),
                 ],
               ),
@@ -738,16 +770,22 @@ class _TransferViewState extends State<TransferView> {
                 foregroundColor: ink,
                 padding: const EdgeInsets.symmetric(vertical: 15),
               ),
-              onPressed: selected == null || _sendingText
+              onPressed: selectedTargets.isEmpty || _sendingText
                   ? null
-                  : () => _sendText(selected.id),
+                  : _sendText,
               icon: _sendingText
                   ? const SizedBox.square(
                       dimension: 17,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
                   : const Icon(Icons.send_rounded, size: 19),
-              label: Text(_sendingText ? '正在发送…' : '发送文字'),
+              label: Text(
+                _sendingText
+                    ? '正在发送…'
+                    : selectedTargets.length > 1
+                        ? '发送到 ${selectedTargets.length} 台设备'
+                        : '发送文字',
+              ),
             ),
           ),
           const Padding(
@@ -792,30 +830,64 @@ class _TransferViewState extends State<TransferView> {
                   label: const Text('选择文件'),
                 ),
               ),
-              if (controller.draftFiles.isNotEmpty) ...[
-                const SizedBox(width: 10),
-                Expanded(
-                  child: FilledButton.icon(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: Colors.white,
-                      foregroundColor: ink,
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                    ),
-                    onPressed: selected == null || _sendingFiles
-                        ? null
-                        : () => _sendFiles(selected.id),
-                    icon: _sendingFiles
-                        ? const SizedBox.square(
-                            dimension: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.upload_file_rounded, size: 19),
-                    label: Text('发送 ${controller.draftFiles.length} 项'),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.white,
+                    side: const BorderSide(color: Colors.white24),
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                  ),
+                  onPressed: controller.preparingFolder
+                      ? null
+                      : () async {
+                          final error = await controller.pickFolder();
+                          if (mounted) showMessage(context, error);
+                        },
+                  icon: controller.preparingFolder
+                      ? const SizedBox.square(
+                          dimension: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.folder_zip_outlined, size: 19),
+                  label: Text(
+                    controller.preparingFolder
+                        ? '打包 ${(controller.folderProgress * 100).round()}%'
+                        : '选择文件夹',
                   ),
                 ),
-              ],
+              ),
             ],
           ),
+          if (controller.draftFiles.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: Colors.white,
+                  foregroundColor: ink,
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                ),
+                onPressed: selectedTargets.isEmpty || _sendingFiles
+                    ? null
+                    : _sendFiles,
+                icon: _sendingFiles
+                    ? const SizedBox.square(
+                        dimension: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.upload_file_rounded, size: 19),
+                label: Text(
+                  _sendingFiles
+                      ? '正在发送…'
+                      : selectedTargets.length > 1
+                          ? '发送 ${controller.draftFiles.length} 项到 ${selectedTargets.length} 台设备'
+                          : '发送 ${controller.draftFiles.length} 项',
+                ),
+              ),
+            ),
+          ],
           const SizedBox(height: 16),
           Container(
             padding: const EdgeInsets.fromLTRB(13, 8, 8, 8),
@@ -866,26 +938,37 @@ class _TransferViewState extends State<TransferView> {
     );
   }
 
-  Future<void> _sendText(String peerId) async {
+  Future<void> _sendText() async {
+    final targets = Set<String>.from(controller.selectedPeerIds);
     setState(() => _sendingText = true);
-    final error = await controller.sendTextTo(peerId, _text.text);
+    final error = await controller.sendTextToTargets(targets, _text.text);
     if (!mounted) return;
     setState(() => _sendingText = false);
     if (error == null) {
       _text.clear();
       controller.setComposerText('');
-      showMessage(context, '文字已送达');
+      showMessage(
+        context,
+        targets.length > 1 ? '文字已依次发送到 ${targets.length} 台设备' : '文字已送达',
+      );
     } else {
       showMessage(context, error);
     }
   }
 
-  Future<void> _sendFiles(String peerId) async {
+  Future<void> _sendFiles() async {
+    final targets = Set<String>.from(controller.selectedPeerIds);
     setState(() => _sendingFiles = true);
-    final error = await controller.sendDraftFilesTo(peerId);
+    final error = await controller.sendDraftFilesToTargets(targets);
     if (!mounted) return;
     setState(() => _sendingFiles = false);
-    showMessage(context, error ?? '文件已发送');
+    showMessage(
+      context,
+      error ??
+          (targets.length > 1
+              ? '已依次分发到 ${targets.length} 台设备'
+              : '文件已发送'),
+    );
   }
 
   Widget _buildActive(List<TransferRecord> active) {
@@ -1113,7 +1196,13 @@ class _DraftRow extends StatelessWidget {
       ),
       child: Row(
         children: [
-          Icon(kindIcon(file.kind), size: 19, color: const Color(0xFF8CE3D5)),
+          Icon(
+            file.isFolderArchive
+                ? Icons.folder_zip_outlined
+                : kindIcon(file.kind),
+            size: 19,
+            color: const Color(0xFF8CE3D5),
+          ),
           const SizedBox(width: 9),
           Expanded(
             child: Text(
