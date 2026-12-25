@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:file_picker/file_picker.dart';
@@ -56,6 +57,7 @@ class AppController extends ChangeNotifier {
   String? _initializationError;
   List<String> localAddresses = [];
   final Map<String, DiscoveredDevice> _discovered = {};
+  final Map<String, DiscoveredDevice> _manualDevices = {};
   final Map<String, TransferJob> _jobs = {};
   final List<DraftFile> _draftFiles = [];
   String _composerText = '';
@@ -185,6 +187,9 @@ class AppController extends ChangeNotifier {
 
   List<DiscoveredDevice> get discoveredDevices {
     final merged = <String, DiscoveredDevice>{..._discovered};
+    for (final entry in _manualDevices.entries) {
+      merged.putIfAbsent(entry.key, () => entry.value);
+    }
     final relay = _relay;
     if (relay != null && relay.isConnected) {
       for (final device in relay.devices) {
@@ -210,6 +215,7 @@ class AppController extends ChangeNotifier {
 
   bool isOnline(String peerId) {
     return _discovered.containsKey(peerId) ||
+        _manualDevices.containsKey(peerId) ||
         (_relay?.isConnected == true &&
             _relay?.deviceById(peerId) != null);
   }
@@ -230,6 +236,15 @@ class AppController extends ChangeNotifier {
         address: discovered.address,
         port: discovered.port,
         lastSeen: discovered.lastSeen,
+      );
+    }
+    final manual = _manualDevices[peerId];
+    if (manual != null) {
+      return peer.copyWith(
+        name: manual.name,
+        address: manual.address,
+        port: manual.port,
+        lastSeen: DateTime.now(),
       );
     }
     final relayDevice = _relay?.isConnected == true
@@ -281,6 +296,62 @@ class AppController extends ChangeNotifier {
     _client?.localName = store.identity.name;
     _discovery?.updateName(store.identity.name);
     await _relay?.updateIdentity();
+  }
+
+  Future<String?> connectManualAddress(String input) async {
+    var value = input.trim();
+    if (value.isEmpty) return '请输入另一台设备显示的 IP:端口';
+    if (!value.contains('://')) value = 'http://$value';
+    final uri = Uri.tryParse(value);
+    if (uri == null ||
+        uri.host.isEmpty ||
+        uri.port <= 0 ||
+        uri.port > 65535) {
+      return '地址格式应为 192.168.1.2:端口';
+    }
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+    try {
+      final request = await client.getUrl(
+        Uri(
+          scheme: 'http',
+          host: uri.host,
+          port: uri.port,
+          path: '/api/v1/info',
+        ),
+      );
+      final response = await request.close().timeout(const Duration(seconds: 5));
+      final builder = BytesBuilder(copy: false);
+      await for (final chunk in response.timeout(const Duration(seconds: 5))) {
+        builder.add(chunk);
+        if (builder.length > 32 * 1024) return '对方返回的信息异常';
+      }
+      if (response.statusCode != HttpStatus.ok) {
+        return '该地址不是可用的随传设备';
+      }
+      final data = jsonDecode(utf8.decode(builder.takeBytes()));
+      if (data is! Map || data['app'] != 'suichuan') {
+        return '该地址不是随传设备';
+      }
+      final device = DiscoveredDevice(
+        id: data['deviceId'] as String,
+        name: data['name'] as String,
+        platform: appPlatformFrom(data['platform'] as String?),
+        address: uri.host,
+        port: uri.port,
+        lastSeen: DateTime.now(),
+        pairingSession: data['pairingSession'] as String?,
+        pairingPublicKey: data['pairingPublicKey'] as String?,
+        pairingExpiresAt: data['pairingExpiresAt'] as int?,
+      );
+      if (device.id == store.identity.id) return '这是本机地址，请输入另一台设备的地址';
+      _manualDevices[device.id] = device;
+      if (!_disposed) notifyListeners();
+      return null;
+    } on Object {
+      return '无法连接该地址，请确认对方 App 正打开、地址和端口正确，并允许防火墙访问';
+    } finally {
+      client.close(force: true);
+    }
   }
 
   Future<String?> configureRelay(String url) async {
@@ -437,6 +508,16 @@ class AppController extends ChangeNotifier {
           lastSeen: DateTime.now(),
         ),
       );
+      if (target.address != 'relay') {
+        _manualDevices[paired.id] = DiscoveredDevice(
+          id: paired.id,
+          name: paired.name,
+          platform: paired.platform,
+          address: target.address,
+          port: target.port,
+          lastSeen: DateTime.now(),
+        );
+      }
       selectOnlyPeer(paired.id);
       if (store.defaultPeerId == null) {
         await store.setDefaultPeer(paired.id);

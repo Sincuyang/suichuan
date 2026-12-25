@@ -145,6 +145,25 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
         return;
       }
 
+      if (request.method == 'GET' &&
+          request.uri.path == '/api/v1/info') {
+        final session = pairing.validSession();
+        _writeJson(response, HttpStatus.ok, {
+          'app': 'suichuan',
+          'version': 1,
+          'deviceId': store.identity.id,
+          'name': store.identity.name,
+          'platform': store.identity.platform.name,
+          'port': port,
+          'pairingSession': session?.id,
+          'pairingPublicKey': session == null
+              ? null
+              : base64.encode(session.publicKey.bytes),
+          'pairingExpiresAt': session?.expiresAt.millisecondsSinceEpoch,
+        });
+        return;
+      }
+
       if (request.method == 'POST' &&
           request.uri.path == '/api/v1/pair') {
         await _handlePair(request);

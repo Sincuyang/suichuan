@@ -4,10 +4,10 @@
 
 ## 立即下载
 
-- **vivo / Android 手机和平板（推荐）**：[下载 v1.2.0 arm64 APK](https://github.com/Sincuyang/suichuan/releases/download/v1.2.0/suichuan-android-arm64-v1.2.0.apk)
-- **Windows 电脑**：[下载 v1.2.0 Windows x64 发布包](https://github.com/Sincuyang/suichuan/releases/download/v1.2.0/suichuan-windows-x64-v1.2.0.zip)
-- **较旧的 32 位 Android 设备**：[下载 v1.2.0 armv7 APK](https://github.com/Sincuyang/suichuan/releases/download/v1.2.0/suichuan-android-armv7-v1.2.0.apk)
-- [查看 v1.2.0 发布说明](https://github.com/Sincuyang/suichuan/releases/tag/v1.2.0)
+- **vivo / Android 手机和平板（推荐）**：[下载 v1.2.1 arm64 APK](https://github.com/Sincuyang/suichuan/releases/download/v1.2.1/suichuan-android-arm64-v1.2.1.apk)
+- **Windows 电脑**：[下载 v1.2.1 Windows x64 发布包](https://github.com/Sincuyang/suichuan/releases/download/v1.2.1/suichuan-windows-x64-v1.2.1.zip)
+- **较旧的 32 位 Android 设备**：[下载 v1.2.1 armv7 APK](https://github.com/Sincuyang/suichuan/releases/download/v1.2.1/suichuan-android-armv7-v1.2.1.apk)
+- [查看 v1.2.1 发布说明](https://github.com/Sincuyang/suichuan/releases/tag/v1.2.1)
 
 > 校园网跨网络传输需要先部署本项目提供的公网中转服务。部署后，在 App 顶部点击“公网中转”，填写 `wss://你的中转域名`。没有配置中转地址时，App 仍使用局域网直连。
 
@@ -20,6 +20,7 @@
 - 设备专属随机密钥、AES-256-GCM 消息加密和文件分块加密。
 - 文字、图片、视频、普通文件发送；支持进度、暂停、继续、取消和断线续传。
 - 默认设备、星标选择和 Android 系统分享自动发送。
+- 自动发现被热点、VPN 或校园网广播策略拦截时，可手动输入另一台设备顶部显示的 `IP:端口` 建立直连。
 
 ### 公网加密中转
 
@@ -85,9 +86,10 @@ Windows 可先本机运行验证：
 
 1. 两台设备打开随传。同一 Wi-Fi 下会自动出现在“附近设备”。
 2. 使用中转时，两端都配置同一个公网中转地址；在线设备会出现在同一个列表。
-3. 接收端点击二维码按钮，显示配对码；发送端输入 8 位配对码，Android 也可直接扫码。
-4. 点星标设置默认设备。开启“从系统分享时自动发送”后，在系统分享面板选择随传。
-5. 接收到的文件自动进入备传池。
+3. 如果热点或校园网没有自动显示设备，点击“手动输入对方的 IP:端口”，填写另一台随传顶部显示的地址。
+4. 接收端点击二维码按钮，显示配对码；发送端输入 8 位配对码，Android 也可直接扫码。
+5. 点星标设置默认设备。开启“从系统分享时自动发送”后，在系统分享面板选择随传。
+6. 接收到的文件自动进入备传池。
 
 校园网仍需先在浏览器完成学校自己的认证，并允许访问所部署的 `wss://` 域名。中转无法绕过学校对目标域名的主动封锁。
 
@@ -122,11 +124,11 @@ Flutter 测试覆盖局域网配对、文字、700 KB 分块文件和暂停恢�
 
 ## 构建产物
 
-- `dist/android/suichuan-android-arm64-v1.2.0.apk`
-- `dist/android/suichuan-android-armv7-v1.2.0.apk`
-- `dist/android/suichuan-android-x86_64-v1.2.0.apk`
+- `dist/android/suichuan-android-arm64-v1.2.1.apk`
+- `dist/android/suichuan-android-armv7-v1.2.1.apk`
+- `dist/android/suichuan-android-x86_64-v1.2.1.apk`
 - `dist/windows/suichuan/suichuan.exe`
-- `dist/suichuan-windows-x64-v1.2.0.zip`
+- `dist/suichuan-windows-x64-v1.2.1.zip`
 - `dist/relay/`：Windows 与 Linux 中转服务端
 - `dist/SHA256SUMS.txt`：构建产物校验值
 

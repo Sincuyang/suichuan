@@ -50,6 +50,23 @@ void main() {
     )..localName = '测试手机';
 
     try {
+      final infoClient = HttpClient();
+      final infoRequest = await infoClient.getUrl(
+        Uri(
+          scheme: 'http',
+          host: InternetAddress.loopbackIPv4.address,
+          port: server.port,
+          path: '/api/v1/info',
+        ),
+      );
+      final infoResponse = await infoRequest.close();
+      final info = jsonDecode(await infoResponse.transform(utf8.decoder).join())
+          as Map<String, dynamic>;
+      infoClient.close(force: true);
+      expect(info['deviceId'], receiverStore.identity.id);
+      expect(info['pairingSession'], pairing.current!.id);
+      expect(info['pairingPublicKey'], base64.encode(receiverPublicKey.bytes));
+
       final target = DiscoveredDevice(
         id: receiverStore.identity.id,
         name: receiverStore.identity.name,
