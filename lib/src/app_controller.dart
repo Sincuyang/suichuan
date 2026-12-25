@@ -1,0 +1,758 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+
+import 'crypto_service.dart';
+import 'discovery_service.dart';
+import 'models.dart';
+import 'pairing.dart';
+import 'persistent_store.dart';
+import 'transfer_client.dart';
+import 'transfer_server.dart';
+
+class DraftFile {
+  const DraftFile({
+    required this.id,
+    required this.path,
+    required this.name,
+    required this.size,
+    required this.kind,
+  });
+
+  final String id;
+  final String path;
+  final String name;
+  final int size;
+  final TransferKind kind;
+}
+
+class AppController extends ChangeNotifier {
+  AppController(this.crypto, this.store);
+
+  final CryptoService crypto;
+  final PersistentStore store;
+  PairingSessionHolder pairing = PairingSessionHolder();
+  TransferServer? _server;
+  DiscoveryService? _discovery;
+  TransferClient? _client;
+  Timer? _pruneTimer;
+  Timer? _pairingTimer;
+  Timer? _poolTimer;
+  bool _initialized = false;
+  bool _disposed = false;
+  String? _initializationError;
+  List<String> localAddresses = [];
+  final Map<String, DiscoveredDevice> _discovered = {};
+  final Map<String, TransferJob> _jobs = {};
+  final List<DraftFile> _draftFiles = [];
+  String _composerText = '';
+  String? _selectedPeerId;
+  Directory? _poolDirectory;
+  int _attentionCounter = 0;
+
+  bool get initialized => _initialized;
+  String? get initializationError => _initializationError;
+  String get composerText => _composerText;
+  String? get selectedPeerId => _selectedPeerId;
+  int get attentionCounter => _attentionCounter;
+  List<DraftFile> get draftFiles => List.unmodifiable(_draftFiles);
+  PairingSession? get currentPairing {
+    final session = pairing.current;
+    if (session == null) return null;
+    if (session.expired || session.failedAttempts >= 3) return null;
+    return session;
+  }
+
+  int get serverPort => _server?.port ?? 0;
+  String get poolDirectoryPath => _poolDirectory?.path ?? '正在准备接收目录';
+
+  Future<void> initialize() async {
+    if (_initialized) return;
+    await store.load();
+    store.addListener(_relayStoreChange);
+    final identityKeyPair = await crypto.newEphemeralKeyPair();
+    final identityPublicKey = await crypto.publicKeyOf(identityKeyPair);
+    await store.saveIdentityPublicKey(base64Url.encode(identityPublicKey.bytes));
+    _client = TransferClient(crypto: crypto, localDeviceId: store.identity.id)
+      ..localName = store.identity.name;
+    _poolDirectory = await _resolvePoolDirectory();
+    final server = TransferServer(
+      crypto: crypto,
+      store: store,
+      pairing: pairing,
+      receiveDirectory: _ensurePoolDirectory,
+    );
+    await server.start();
+    _server = server;
+    final discovery = DiscoveryService(
+      deviceId: store.identity.id,
+      name: store.identity.name,
+      platform: currentPlatform(),
+      onDevice: _onDeviceSeen,
+    );
+    try {
+      await discovery.start(transferPort: server.port);
+      _discovery = discovery;
+    } catch (error) {
+      _initializationError = '无法监听局域网发现端口：$error';
+    }
+    localAddresses = await localIpv4Addresses();
+    _selectedPeerId ??= store.defaultPeerId;
+    _pruneTimer = Timer.periodic(
+      const Duration(seconds: 3),
+      (_) => _pruneDevices(),
+    );
+    _poolTimer = Timer.periodic(
+      const Duration(minutes: 30),
+      (_) => unawaited(cleanupExpiredPool()),
+    );
+    _initialized = true;
+    await cleanupExpiredPool(notify: false);
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<Directory> _resolvePoolDirectory() async {
+    Directory? base;
+    try {
+      base = await getDownloadsDirectory();
+    } catch (_) {}
+    base ??= await getApplicationDocumentsDirectory();
+    return Directory(p.join(base.path, '随传', '备传池'));
+  }
+
+  Future<Directory> _ensurePoolDirectory() async {
+    final directory = _poolDirectory ??= await _resolvePoolDirectory();
+    await directory.create(recursive: true);
+    return directory;
+  }
+
+  void _relayStoreChange() {
+    if (!_disposed) notifyListeners();
+  }
+
+  void _onDeviceSeen(DiscoveredDevice device) {
+    _discovered[device.id] = device;
+    if (!_disposed) notifyListeners();
+  }
+
+  void _pruneDevices() {
+    final threshold = DateTime.now().subtract(
+      const Duration(seconds: 10),
+    );
+    final before = _discovered.length;
+    _discovered.removeWhere(
+      (_, device) => device.lastSeen.isBefore(threshold),
+    );
+    if (before != _discovered.length && !_disposed) notifyListeners();
+  }
+
+  List<DiscoveredDevice> get discoveredDevices {
+    return _discovered.values.toList()
+      ..sort((a, b) => b.lastSeen.compareTo(a.lastSeen));
+  }
+
+  DiscoveredDevice? discoveredById(String id) => _discovered[id];
+
+  bool isOnline(String peerId) => _discovered.containsKey(peerId);
+
+  TrustedPeer? onlinePeer(String peerId) {
+    final peer = store.peerById(peerId);
+    final discovered = _discovered[peerId];
+    if (peer == null || discovered == null) return null;
+    return peer.copyWith(
+      name: discovered.name,
+      address: discovered.address,
+      port: discovered.port,
+      lastSeen: discovered.lastSeen,
+    );
+  }
+
+  void selectPeer(String? id) {
+    _selectedPeerId = id;
+    if (!_disposed) notifyListeners();
+  }
+
+  void setComposerText(String value) {
+    if (_composerText == value) return;
+    _composerText = value;
+  }
+
+  Future<void> renameSelf(String name) async {
+    await store.renameSelf(name);
+    _client?.localName = store.identity.name;
+    _discovery?.updateName(store.identity.name);
+  }
+
+  Future<void> startPairing() async {
+    final keyPair = await crypto.newEphemeralKeyPair();
+    final publicKey = await crypto.publicKeyOf(keyPair);
+    final session = PairingSession(
+      id: crypto.randomHex(12),
+      code: crypto.randomPairingCode(),
+      keyPair: keyPair,
+      publicKey: publicKey,
+      expiresAt: DateTime.now().add(const Duration(minutes: 2)),
+    );
+    pairing.current = session;
+    _discovery?.setPairingOffer(
+      sessionId: session.id,
+      publicKey: base64.encode(publicKey.bytes),
+      expiresAt: session.expiresAt,
+    );
+    _pairingTimer?.cancel();
+    _pairingTimer = Timer(session.expiresAt.difference(DateTime.now()), () {
+      if (pairing.current?.id == session.id) {
+        pairing.clear();
+        _discovery?.clearPairingOffer();
+        if (!_disposed) notifyListeners();
+      }
+    });
+    if (!_disposed) notifyListeners();
+  }
+
+  void cancelPairing() {
+    _pairingTimer?.cancel();
+    pairing.clear();
+    _discovery?.clearPairingOffer();
+    if (!_disposed) notifyListeners();
+  }
+
+  String? pairingInviteUri() {
+    final session = currentPairing;
+    if (session == null || localAddresses.isEmpty) return null;
+    return Uri(
+      scheme: 'suichuan',
+      host: 'pair',
+      queryParameters: {
+        'session': session.id,
+        'code': session.code,
+        'pub': base64.encode(session.publicKey.bytes),
+        'host': localAddresses.first,
+        'port': serverPort.toString(),
+        'id': store.identity.id,
+        'name': store.identity.name,
+        'platform': store.identity.platform.name,
+      },
+    ).toString();
+  }
+
+  DiscoveredDevice? deviceFromInvite(String raw) {
+    try {
+      final uri = Uri.parse(raw.trim());
+      if (uri.scheme != 'suichuan' || uri.host != 'pair') return null;
+      final query = uri.queryParameters;
+      final port = int.tryParse(query['port'] ?? '');
+      if (query['session'] == null ||
+          query['code'] == null ||
+          query['pub'] == null ||
+          query['host'] == null ||
+          query['id'] == null ||
+          port == null) {
+        return null;
+      }
+      return DiscoveredDevice(
+        id: query['id']!,
+        name: query['name'] ?? '待配对设备',
+        platform: appPlatformFrom(query['platform']),
+        address: query['host']!,
+        port: port,
+        lastSeen: DateTime.now(),
+        pairingSession: query['session'],
+        pairingPublicKey: query['pub'],
+        pairingExpiresAt: DateTime.now()
+            .add(const Duration(minutes: 2))
+            .millisecondsSinceEpoch,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String?> pairWithCode(
+    DiscoveredDevice target,
+    String code,
+  ) async {
+    final normalized = crypto.normalizePairingCode(code);
+    if (normalized.length != 8) return '请输入接收端显示的 8 位配对码';
+    try {
+      final paired = await _client!.pair(
+        target: target,
+        pairingCode: normalized,
+      );
+      await store.upsertPeer(
+        TrustedPeer(
+          id: paired.id,
+          name: paired.name,
+          platform: paired.platform,
+          address: paired.address,
+          port: paired.port,
+          token: paired.token,
+          publicKey: paired.publicKey,
+          lastSeen: DateTime.now(),
+        ),
+      );
+      selectPeer(paired.id);
+      if (store.defaultPeerId == null) {
+        await store.setDefaultPeer(paired.id);
+      }
+      return null;
+    } on ProtocolException catch (error) {
+      return error.message;
+    } on SocketException {
+      return '无法连接该设备，请确认双方在同一 Wi-Fi 且接收端保持打开';
+    } catch (_) {
+      return '配对失败，请刷新对方的配对码后重试';
+    }
+  }
+
+  Future<String?> pairWithInvite(String raw) async {
+    final target = deviceFromInvite(raw);
+    if (target == null) return '这不是有效的随传配对二维码';
+    final uri = Uri.parse(raw.trim());
+    return pairWithCode(target, uri.queryParameters['code'] ?? '');
+  }
+
+  Future<String?> pickFiles() async {
+    try {
+      final files = await FilePicker.pickFiles();
+      for (final picked in files) {
+        final path = picked.path;
+        if (path == null) continue;
+        final size = await picked.length() ?? await File(path).length();
+        await addDraftFile(path: path, name: picked.name, size: size);
+      }
+      return null;
+    } catch (_) {
+      return '无法打开文件选择器';
+    }
+  }
+
+  Future<void> addDraftFile({
+    required String path,
+    required String name,
+    required int size,
+  }) async {
+    if (_draftFiles.any((item) => item.path == path)) return;
+    _draftFiles.add(
+      DraftFile(
+        id: crypto.randomHex(12),
+        path: path,
+        name: name,
+        size: size,
+        kind: _kindFromName(name, mimeType: null),
+      ),
+    );
+    if (!_disposed) notifyListeners();
+  }
+
+  void removeDraftFile(String id) {
+    _draftFiles.removeWhere((item) => item.id == id);
+    if (!_disposed) notifyListeners();
+  }
+
+  void clearDraftFiles() {
+    _draftFiles.clear();
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<void> acceptSharedPayload({
+    String? text,
+    List<Map<String, dynamic>> files = const [],
+  }) async {
+    final sharedText = text?.trim();
+    if (sharedText != null && sharedText.isNotEmpty) {
+      _composerText = sharedText;
+    }
+    for (final item in files) {
+      final path = item['path'];
+      final name = item['name'];
+      final mimeType = item['mimeType'] as String?;
+      if (path is! String || name is! String) continue;
+      final file = File(path);
+      if (!await file.exists()) continue;
+      await addDraftFile(
+        path: path,
+        name: name,
+        size: await file.length(),
+      );
+      if (mimeType != null) {
+        final index = _draftFiles.indexWhere((draft) => draft.path == path);
+        if (index >= 0) {
+          final item = _draftFiles[index];
+          _draftFiles[index] = DraftFile(
+            id: item.id,
+            path: item.path,
+            name: item.name,
+            size: item.size,
+            kind: _kindFromName(name, mimeType: mimeType),
+          );
+        }
+      }
+    }
+    _attentionCounter++;
+    notifyListeners();
+
+    final defaultPeerId = store.defaultPeerId;
+    if (!store.autoSendDefault ||
+        defaultPeerId == null ||
+        !isOnline(defaultPeerId)) {
+      return;
+    }
+    if (sharedText != null && sharedText.isNotEmpty) {
+      final error = await sendTextTo(defaultPeerId, sharedText);
+      if (error == null) _composerText = '';
+    }
+    final drafts = List<DraftFile>.from(_draftFiles);
+    for (final draft in drafts) {
+      await sendFileTo(defaultPeerId, draft);
+    }
+    notifyListeners();
+  }
+
+  TransferKind _kindFromName(String name, {String? mimeType}) {
+    final extension = p.extension(name).toLowerCase();
+    if (mimeType?.startsWith('image/') == true ||
+        const {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.heic', '.bmp'}
+            .contains(extension)) {
+      return TransferKind.image;
+    }
+    if (mimeType?.startsWith('video/') == true ||
+        const {'.mp4', '.mov', '.mkv', '.avi', '.webm', '.m4v'}
+            .contains(extension)) {
+      return TransferKind.video;
+    }
+    return TransferKind.file;
+  }
+
+  Future<String?> sendTextTo(String peerId, String text) async {
+    if (text.trim().isEmpty) return '请先输入要发送的文字';
+    final peer = onlinePeer(peerId);
+    if (peer == null) return '目标设备不在线';
+    final id = crypto.randomHex(16);
+    final now = DateTime.now();
+    store.upsertRecord(
+      TransferRecord(
+        id: id,
+        direction: TransferDirection.sent,
+        peerId: peer.id,
+        peerName: peer.name,
+        kind: TransferKind.text,
+        status: TransferStatus.sending,
+        createdAt: now,
+        text: text,
+      ),
+      persist: false,
+    );
+    try {
+      await _client!.sendText(
+        peer: peer,
+        address: peer.address,
+        port: peer.port,
+        transferId: id,
+        text: text,
+      );
+      final record = store.recordById(id)!;
+      store.upsertRecord(
+        record.copyWith(
+          status: TransferStatus.completed,
+          completedAt: DateTime.now(),
+        ),
+      );
+      return null;
+    } catch (error) {
+      final record = store.recordById(id)!;
+      store.upsertRecord(
+        record.copyWith(
+          status: TransferStatus.failed,
+          error: _describeError(error),
+        ),
+      );
+      return _describeError(error);
+    }
+  }
+
+  Future<String?> sendDraftFilesTo(String peerId) async {
+    if (_draftFiles.isEmpty) return '请先选择文件';
+    final files = List<DraftFile>.from(_draftFiles);
+    String? firstError;
+    for (final draft in files) {
+      final error = await sendFileTo(peerId, draft);
+      firstError ??= error;
+    }
+    return firstError;
+  }
+
+  Future<String?> sendFileTo(String peerId, DraftFile draft) async {
+    final peer = onlinePeer(peerId);
+    if (peer == null) return '目标设备不在线';
+    final id = crypto.randomHex(16);
+    store.upsertRecord(
+      TransferRecord(
+        id: id,
+        direction: TransferDirection.sent,
+        peerId: peer.id,
+        peerName: peer.name,
+        kind: draft.kind,
+        status: TransferStatus.sending,
+        createdAt: DateTime.now(),
+        fileName: draft.name,
+        filePath: draft.path,
+        size: draft.size,
+      ),
+    );
+    final job = TransferJob();
+    _jobs[id] = job;
+    try {
+      await _client!.sendFile(
+        peer: peer,
+        address: peer.address,
+        port: peer.port,
+        transferId: id,
+        filePath: draft.path,
+        kind: draft.kind,
+        job: job,
+        onProgress: (transferred) {
+          final record = store.recordById(id);
+          if (record == null) return;
+          store.upsertRecord(
+            record.copyWith(
+              status: TransferStatus.sending,
+              transferred: transferred,
+            ),
+            persist: false,
+          );
+        },
+      );
+      final record = store.recordById(id)!;
+      store.upsertRecord(
+        record.copyWith(
+          status: TransferStatus.completed,
+          transferred: draft.size,
+          completedAt: DateTime.now(),
+        ),
+      );
+      _draftFiles.removeWhere((item) => item.id == draft.id);
+      notifyListeners();
+      return null;
+    } on TransferCancelled {
+      final record = store.recordById(id)!;
+      store.upsertRecord(
+        record.copyWith(status: TransferStatus.cancelled, error: '已取消'),
+      );
+      _draftFiles.removeWhere((item) => item.id == draft.id);
+      return null;
+    } catch (error) {
+      final record = store.recordById(id)!;
+      store.upsertRecord(
+        record.copyWith(
+          status: TransferStatus.failed,
+          error: _describeError(error),
+        ),
+      );
+      return _describeError(error);
+    } finally {
+      _jobs.remove(id);
+    }
+  }
+
+  void pauseTransfer(String id) {
+    final job = _jobs[id];
+    final record = store.recordById(id);
+    if (job == null || record == null) return;
+    job.pause();
+    store.upsertRecord(
+      record.copyWith(status: TransferStatus.paused),
+      persist: false,
+    );
+  }
+
+  void resumeTransfer(String id) {
+    final job = _jobs[id];
+    final record = store.recordById(id);
+    if (job == null || record == null) return;
+    job.resume();
+    store.upsertRecord(
+      record.copyWith(status: TransferStatus.sending),
+      persist: false,
+    );
+  }
+
+  void cancelTransfer(String id) {
+    _jobs[id]?.cancel();
+  }
+
+  bool hasJob(String id) => _jobs.containsKey(id);
+
+  String _describeError(Object error) {
+    if (error is ProtocolException) return error.message;
+    return '传输失败，请检查网络后重试';
+  }
+
+  List<TransferRecord> get poolRecords {
+    return store.history
+        .where(
+          (record) =>
+              record.inPool &&
+              record.kind != TransferKind.text &&
+              record.filePath != null,
+        )
+        .toList();
+  }
+
+  Future<String?> addRecordToPool(String id) async {
+    final record = store.recordById(id);
+    final sourcePath = record?.filePath;
+    if (record == null || sourcePath == null) return '该记录没有可用文件';
+    final source = File(sourcePath);
+    if (!await source.exists()) return '原文件已不存在';
+    try {
+      final directory = await _ensurePoolDirectory();
+      final target = _uniqueFile(directory, record.fileName ?? p.basename(sourcePath));
+      await source.copy(target.path);
+      store.upsertRecord(
+        record.copyWith(
+          filePath: target.path,
+          inPool: true,
+          poolAddedAt: DateTime.now(),
+          poolPinned: false,
+        ),
+      );
+      return null;
+    } catch (_) {
+      return '复制到备传池失败，请检查磁盘空间';
+    }
+  }
+
+  Future<void> setPoolPinned(Set<String> ids, bool pinned) async {
+    for (final id in ids) {
+      final record = store.recordById(id);
+      if (record != null) {
+        store.upsertRecord(record.copyWith(poolPinned: pinned));
+      }
+    }
+  }
+
+  Future<void> removeFromPool(
+    Set<String> ids, {
+    required bool deleteRecords,
+  }) async {
+    final records = ids
+        .map(store.recordById)
+        .whereType<TransferRecord>()
+        .toList();
+    for (final record in records) {
+      final path = record.filePath;
+      if (path != null && _isManagedPath(path)) {
+        try {
+          final file = File(path);
+          if (await file.exists()) await file.delete();
+        } catch (_) {}
+      }
+    }
+    if (deleteRecords) {
+      await store.removeRecords(ids);
+      return;
+    }
+    for (final record in records) {
+      store.upsertRecord(
+        record.copyWith(
+          inPool: false,
+          clearPoolAddedAt: true,
+          clearFilePath: true,
+          poolPinned: false,
+        ),
+      );
+    }
+  }
+
+  Future<void> deleteRecords(Set<String> ids) async {
+    final active = ids.where((id) => _jobs.containsKey(id)).toList();
+    for (final id in active) {
+      _jobs[id]?.cancel();
+    }
+    final withPool = ids
+        .map(store.recordById)
+        .whereType<TransferRecord>()
+        .where((record) => record.inPool)
+        .map((record) => record.id)
+        .toSet();
+    if (withPool.isNotEmpty) {
+      await removeFromPool(withPool, deleteRecords: true);
+    }
+    final remaining = ids.difference(withPool);
+    if (remaining.isNotEmpty) await store.removeRecords(remaining);
+  }
+
+  bool _isManagedPath(String path) {
+    final root = _poolDirectory?.path;
+    if (root == null) return false;
+    final normalizedRoot = p.normalize(root).toLowerCase();
+    final normalizedPath = p.normalize(path).toLowerCase();
+    return normalizedPath == normalizedRoot ||
+        normalizedPath.startsWith('$normalizedRoot${p.separator}');
+  }
+
+  File _uniqueFile(Directory directory, String fileName) {
+    var candidate = File(p.join(directory.path, fileName));
+    if (!candidate.existsSync()) return candidate;
+    final extension = p.extension(fileName);
+    final stem = p.basenameWithoutExtension(fileName);
+    var counter = 1;
+    while (candidate.existsSync()) {
+      candidate = File(p.join(directory.path, '$stem ($counter)$extension'));
+      counter++;
+    }
+    return candidate;
+  }
+
+  Future<void> cleanupExpiredPool({bool notify = true}) async {
+    final days = store.poolRetentionDays;
+    if (days == 0) return;
+    final cutoff = DateTime.now().subtract(Duration(days: days));
+    var changed = false;
+    for (final record in List<TransferRecord>.from(store.history)) {
+      if (!record.inPool || record.poolPinned) continue;
+      final addedAt = record.poolAddedAt ?? record.completedAt ?? record.createdAt;
+      if (addedAt.isAfter(cutoff)) continue;
+      final path = record.filePath;
+      if (path != null && _isManagedPath(path)) {
+        try {
+          final file = File(path);
+          if (await file.exists()) await file.delete();
+        } catch (_) {}
+      }
+      store.upsertRecord(
+        record.copyWith(
+          inPool: false,
+          clearPoolAddedAt: true,
+          clearFilePath: true,
+          poolPinned: false,
+        ),
+        persist: false,
+      );
+      changed = true;
+    }
+    if (changed) {
+      await store.persistHistory();
+    }
+    if (notify && changed && !_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    store.removeListener(_relayStoreChange);
+    _pruneTimer?.cancel();
+    _pairingTimer?.cancel();
+    _poolTimer?.cancel();
+    _client?.dispose();
+    unawaited(_discovery?.stop() ?? Future.value());
+    unawaited(_server?.close() ?? Future.value());
+    super.dispose();
+  }
+}
