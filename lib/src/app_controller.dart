@@ -12,6 +12,7 @@ import 'discovery_service.dart';
 import 'models.dart';
 import 'pairing.dart';
 import 'persistent_store.dart';
+import 'relay_service.dart';
 import 'transfer_client.dart';
 import 'transfer_server.dart';
 
@@ -40,6 +41,7 @@ class AppController extends ChangeNotifier {
   TransferServer? _server;
   DiscoveryService? _discovery;
   TransferClient? _client;
+  RelayService? _relay;
   Timer? _pruneTimer;
   Timer? _pairingTimer;
   Timer? _poolTimer;
@@ -70,6 +72,10 @@ class AppController extends ChangeNotifier {
 
   int get serverPort => _server?.port ?? 0;
   String get poolDirectoryPath => _poolDirectory?.path ?? '正在准备接收目录';
+  RelayStatus get relayStatus => _relay?.status ?? RelayStatus.disabled;
+  String? get relayError => _relay?.lastError;
+  String get relayUrl => _relay?.url ?? store.relayUrl;
+  bool get relayConnected => _relay?.isConnected ?? false;
 
   Future<void> initialize() async {
     if (_initialized) return;
@@ -102,6 +108,14 @@ class AppController extends ChangeNotifier {
       _initializationError = '无法监听局域网发现端口：$error';
     }
     localAddresses = await localIpv4Addresses();
+    final relay = RelayService(
+      crypto: crypto,
+      store: store,
+      pairing: pairing,
+      receiveDirectory: _ensurePoolDirectory,
+    )..addListener(_relayChanged);
+    _relay = relay;
+    unawaited(relay.configure(store.relayUrl));
     _selectedPeerId ??= store.defaultPeerId;
     _pruneTimer = Timer.periodic(
       const Duration(seconds: 3),
@@ -135,6 +149,10 @@ class AppController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
+  void _relayChanged() {
+    if (!_disposed) notifyListeners();
+  }
+
   void _onDeviceSeen(DiscoveredDevice device) {
     _discovered[device.id] = device;
     if (!_disposed) notifyListeners();
@@ -152,23 +170,63 @@ class AppController extends ChangeNotifier {
   }
 
   List<DiscoveredDevice> get discoveredDevices {
-    return _discovered.values.toList()
+    final merged = <String, DiscoveredDevice>{..._discovered};
+    final relay = _relay;
+    if (relay != null && relay.isConnected) {
+      for (final device in relay.devices) {
+        if (merged.containsKey(device.id)) continue;
+        merged[device.id] = DiscoveredDevice(
+          id: device.id,
+          name: device.name,
+          platform: device.platform,
+          address: 'relay',
+          port: 0,
+          lastSeen: DateTime.now(),
+          pairingSession: device.pairingSession,
+          pairingPublicKey: device.pairingPublicKey,
+          pairingExpiresAt: device.pairingExpiresAt,
+        );
+      }
+    }
+    return merged.values.toList()
       ..sort((a, b) => b.lastSeen.compareTo(a.lastSeen));
   }
 
   DiscoveredDevice? discoveredById(String id) => _discovered[id];
 
-  bool isOnline(String peerId) => _discovered.containsKey(peerId);
+  bool isOnline(String peerId) {
+    return _discovered.containsKey(peerId) ||
+        (_relay?.isConnected == true &&
+            _relay?.deviceById(peerId) != null);
+  }
+
+  bool isRelayOnly(String peerId) {
+    return _discovered[peerId] == null &&
+        _relay?.isConnected == true &&
+        _relay?.deviceById(peerId) != null;
+  }
 
   TrustedPeer? onlinePeer(String peerId) {
     final peer = store.peerById(peerId);
     final discovered = _discovered[peerId];
-    if (peer == null || discovered == null) return null;
+    if (peer == null) return null;
+    if (discovered != null) {
+      return peer.copyWith(
+        name: discovered.name,
+        address: discovered.address,
+        port: discovered.port,
+        lastSeen: discovered.lastSeen,
+      );
+    }
+    final relayDevice = _relay?.isConnected == true
+        ? _relay?.deviceById(peerId)
+        : null;
+    if (relayDevice == null) return null;
     return peer.copyWith(
-      name: discovered.name,
-      address: discovered.address,
-      port: discovered.port,
-      lastSeen: discovered.lastSeen,
+      name: relayDevice.name,
+      address: 'relay',
+      port: 0,
+      lastSeen: DateTime.now(),
     );
   }
 
@@ -186,6 +244,29 @@ class AppController extends ChangeNotifier {
     await store.renameSelf(name);
     _client?.localName = store.identity.name;
     _discovery?.updateName(store.identity.name);
+    await _relay?.updateIdentity();
+  }
+
+  Future<String?> configureRelay(String url) async {
+    final value = url.trim();
+    if (value.isNotEmpty) {
+      final uri = Uri.tryParse(value);
+      if (uri == null ||
+          (uri.scheme != 'wss' && uri.scheme != 'ws') ||
+          uri.host.isEmpty) {
+        return '请输入完整的 wss:// 或 ws:// 中转地址';
+      }
+      if (uri.scheme == 'ws' &&
+          uri.host != 'localhost' &&
+          uri.host != '127.0.0.1' &&
+          uri.host != '10.0.2.2') {
+        return '公网中转必须使用 wss:// 加密连接';
+      }
+    }
+    await store.setRelayUrl(value);
+    await _relay?.configure(value);
+    if (!_disposed) notifyListeners();
+    return null;
   }
 
   Future<void> startPairing() async {
@@ -204,11 +285,13 @@ class AppController extends ChangeNotifier {
       publicKey: base64.encode(publicKey.bytes),
       expiresAt: session.expiresAt,
     );
+    _relay?.publishPairing(session);
     _pairingTimer?.cancel();
     _pairingTimer = Timer(session.expiresAt.difference(DateTime.now()), () {
       if (pairing.current?.id == session.id) {
         pairing.clear();
         _discovery?.clearPairingOffer();
+        _relay?.publishPairing(null);
         if (!_disposed) notifyListeners();
       }
     });
@@ -219,12 +302,15 @@ class AppController extends ChangeNotifier {
     _pairingTimer?.cancel();
     pairing.clear();
     _discovery?.clearPairingOffer();
+    _relay?.publishPairing(null);
     if (!_disposed) notifyListeners();
   }
 
   String? pairingInviteUri() {
     final session = currentPairing;
-    if (session == null || localAddresses.isEmpty) return null;
+    if (session == null) return null;
+    final useRelay = _relay?.isConnected ?? false;
+    if (localAddresses.isEmpty && !useRelay) return null;
     return Uri(
       scheme: 'suichuan',
       host: 'pair',
@@ -232,8 +318,9 @@ class AppController extends ChangeNotifier {
         'session': session.id,
         'code': session.code,
         'pub': base64.encode(session.publicKey.bytes),
-        'host': localAddresses.first,
-        'port': serverPort.toString(),
+        'host': useRelay ? 'relay' : localAddresses.first,
+        'port': useRelay ? '0' : serverPort.toString(),
+        'transport': useRelay ? 'relay' : 'lan',
         'id': store.identity.id,
         'name': store.identity.name,
         'platform': store.identity.platform.name,
@@ -255,12 +342,13 @@ class AppController extends ChangeNotifier {
           port == null) {
         return null;
       }
+      final relay = query['transport'] == 'relay';
       return DiscoveredDevice(
         id: query['id']!,
         name: query['name'] ?? '待配对设备',
         platform: appPlatformFrom(query['platform']),
-        address: query['host']!,
-        port: port,
+        address: relay ? 'relay' : query['host']!,
+        port: relay ? 0 : port,
         lastSeen: DateTime.now(),
         pairingSession: query['session'],
         pairingPublicKey: query['pub'],
@@ -280,10 +368,27 @@ class AppController extends ChangeNotifier {
     final normalized = crypto.normalizePairingCode(code);
     if (normalized.length != 8) return '请输入接收端显示的 8 位配对码';
     try {
-      final paired = await _client!.pair(
-        target: target,
-        pairingCode: normalized,
-      );
+      late PairedDevice paired;
+      if (target.address == 'relay') {
+        paired = await _relay!.pair(
+          target: target,
+          pairingCode: normalized,
+        );
+      } else {
+        try {
+          paired = await _client!.pair(
+            target: target,
+            pairingCode: normalized,
+          );
+        } on Object {
+          final relayTarget = _relayTarget(target.id);
+          if (relayTarget == null || !relayTarget.pairingOpen) rethrow;
+          paired = await _relay!.pair(
+            target: relayTarget,
+            pairingCode: normalized,
+          );
+        }
+      }
       await store.upsertPeer(
         TrustedPeer(
           id: paired.id,
@@ -304,10 +409,38 @@ class AppController extends ChangeNotifier {
     } on ProtocolException catch (error) {
       return error.message;
     } on SocketException {
-      return '无法连接该设备，请确认双方在同一 Wi-Fi 且接收端保持打开';
+      return target.address == 'relay'
+          ? '公网中转未连接，请检查网络后再试'
+          : '无法连接该设备，请确认双方在同一 Wi-Fi 且接收端保持打开';
     } catch (_) {
       return '配对失败，请刷新对方的配对码后重试';
     }
+  }
+
+  DiscoveredDevice? _relayTarget(String deviceId) {
+    final relay = _relay;
+    if (relay == null || !relay.isConnected) return null;
+    final device = relay.deviceById(deviceId);
+    if (device == null) return null;
+    return DiscoveredDevice(
+      id: device.id,
+      name: device.name,
+      platform: device.platform,
+      address: 'relay',
+      port: 0,
+      lastSeen: DateTime.now(),
+      pairingSession: device.pairingSession,
+      pairingPublicKey: device.pairingPublicKey,
+      pairingExpiresAt: device.pairingExpiresAt,
+    );
+  }
+
+  TrustedPeer? _relayPeerView(TrustedPeer peer) {
+    if (!(_relay?.isConnected ?? false) ||
+        _relay?.deviceById(peer.id) == null) {
+      return null;
+    }
+    return peer.copyWith(address: 'relay', port: 0);
   }
 
   Future<String?> pairWithInvite(String raw) async {
@@ -449,13 +582,23 @@ class AppController extends ChangeNotifier {
       persist: false,
     );
     try {
-      await _client!.sendText(
-        peer: peer,
-        address: peer.address,
-        port: peer.port,
-        transferId: id,
-        text: text,
-      );
+      if (peer.address == 'relay') {
+        await _relay!.sendText(peer: peer, transferId: id, text: text);
+      } else {
+        try {
+          await _client!.sendText(
+            peer: peer,
+            address: peer.address,
+            port: peer.port,
+            transferId: id,
+            text: text,
+          );
+        } on Object {
+          final relayPeer = _relayPeerView(peer);
+          if (relayPeer == null) rethrow;
+          await _relay!.sendText(peer: relayPeer, transferId: id, text: text);
+        }
+      }
       final record = store.recordById(id)!;
       store.upsertRecord(
         record.copyWith(
@@ -508,26 +651,54 @@ class AppController extends ChangeNotifier {
     final job = TransferJob();
     _jobs[id] = job;
     try {
-      await _client!.sendFile(
-        peer: peer,
-        address: peer.address,
-        port: peer.port,
-        transferId: id,
-        filePath: draft.path,
-        kind: draft.kind,
-        job: job,
-        onProgress: (transferred) {
-          final record = store.recordById(id);
-          if (record == null) return;
-          store.upsertRecord(
-            record.copyWith(
-              status: TransferStatus.sending,
-              transferred: transferred,
-            ),
-            persist: false,
+      void onProgress(int transferred) {
+        final record = store.recordById(id);
+        if (record == null) return;
+        store.upsertRecord(
+          record.copyWith(
+            status: TransferStatus.sending,
+            transferred: transferred,
+          ),
+          persist: false,
+        );
+      }
+
+      if (peer.address == 'relay') {
+        await _relay!.sendFile(
+          peer: peer,
+          transferId: id,
+          filePath: draft.path,
+          kind: draft.kind,
+          job: job,
+          onProgress: onProgress,
+        );
+      } else {
+        try {
+          await _client!.sendFile(
+            peer: peer,
+            address: peer.address,
+            port: peer.port,
+            transferId: id,
+            filePath: draft.path,
+            kind: draft.kind,
+            job: job,
+            onProgress: onProgress,
           );
-        },
-      );
+        } on TransferCancelled {
+          rethrow;
+        } on Object {
+          final relayPeer = _relayPeerView(peer);
+          if (relayPeer == null) rethrow;
+          await _relay!.sendFile(
+            peer: relayPeer,
+            transferId: id,
+            filePath: draft.path,
+            kind: draft.kind,
+            job: job,
+            onProgress: onProgress,
+          );
+        }
+      }
       final record = store.recordById(id)!;
       store.upsertRecord(
         record.copyWith(
@@ -751,6 +922,8 @@ class AppController extends ChangeNotifier {
     _pairingTimer?.cancel();
     _poolTimer?.cancel();
     _client?.dispose();
+    _relay?.removeListener(_relayChanged);
+    _relay?.dispose();
     unawaited(_discovery?.stop() ?? Future.value());
     unawaited(_server?.close() ?? Future.value());
     super.dispose();

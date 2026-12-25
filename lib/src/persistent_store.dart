@@ -21,6 +21,8 @@ class PersistentStore extends ChangeNotifier {
   String? _defaultPeerId;
   bool _autoSendDefault = false;
   int _poolRetentionDays = 7;
+  String _relayAuthKey = '';
+  String _relayUrl = '';
   bool _loaded = false;
 
   bool get loaded => _loaded;
@@ -29,6 +31,8 @@ class PersistentStore extends ChangeNotifier {
   String? get defaultPeerId => _defaultPeerId;
   bool get autoSendDefault => _autoSendDefault;
   int get poolRetentionDays => _poolRetentionDays;
+  String get relayAuthKey => _relayAuthKey;
+  String get relayUrl => _relayUrl;
 
   String _key(String suffix) => '$keyPrefix.$suffix';
 
@@ -82,6 +86,17 @@ class PersistentStore extends ChangeNotifier {
         _preferences.getBool(_key('autoSendDefault')) ?? false;
     _poolRetentionDays =
         _preferences.getInt(_key('poolRetentionDays')) ?? 7;
+    _relayAuthKey = _preferences.getString(_key('relayAuthKey')) ?? '';
+    if (_relayAuthKey.isEmpty) {
+      _relayAuthKey = base64.encode(crypto.randomBytes(32));
+      await _preferences.setString(_key('relayAuthKey'), _relayAuthKey);
+    }
+    _relayUrl =
+        _preferences.getString(_key('relayUrl')) ??
+        const String.fromEnvironment(
+          'SUICHUAN_RELAY_URL',
+          defaultValue: '',
+        );
     _loaded = true;
     if (interrupted) await _persistHistory();
     notifyListeners();
@@ -177,6 +192,12 @@ class PersistentStore extends ChangeNotifier {
     if (value != 0 && value != 1 && value != 7 && value != 30) return;
     _poolRetentionDays = value;
     await _preferences.setInt(_key('poolRetentionDays'), value);
+    notifyListeners();
+  }
+
+  Future<void> setRelayUrl(String value) async {
+    _relayUrl = value.trim();
+    await _preferences.setString(_key('relayUrl'), _relayUrl);
     notifyListeners();
   }
 

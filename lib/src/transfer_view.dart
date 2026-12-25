@@ -8,6 +8,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import 'app_controller.dart';
 import 'models.dart';
+import 'relay_service.dart';
 import 'ui_helpers.dart';
 
 class TransferView extends StatefulWidget {
@@ -164,10 +165,145 @@ class _TransferViewState extends State<TransferView> {
                 ],
               ),
             ),
+            ActionChip(
+              avatar: Icon(
+                controller.relayConnected
+                    ? Icons.cloud_done_rounded
+                    : Icons.cloud_outlined,
+                size: 16,
+                color: controller.relayConnected ? teal : muted,
+              ),
+              backgroundColor: controller.relayConnected
+                  ? mint
+                  : paper,
+              side: BorderSide(color: ink.withValues(alpha: 0.09)),
+              label: Text(
+                _relayStatusLabel(),
+                style: TextStyle(
+                  color: controller.relayConnected ? teal : muted,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              onPressed: _configureRelay,
+            ),
           ],
         ),
       ],
     );
+  }
+
+  String _relayStatusLabel() {
+    return switch (controller.relayStatus) {
+      RelayStatus.disabled => '公网中转 · 点击配置',
+      RelayStatus.connecting => '公网中转 · 连接中',
+      RelayStatus.connected => '公网中转 · 已连接',
+      RelayStatus.reconnecting => '公网中转 · 重连中',
+      RelayStatus.error => '公网中转 · 地址有误',
+    };
+  }
+
+  Future<void> _configureRelay() async {
+    final urlController = TextEditingController(text: controller.relayUrl);
+    var busy = false;
+    String? error;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('公网加密中转'),
+          content: SizedBox(
+            width: 460,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '校园网隔离设备、或者手机和电脑不在同一网络时，随传会通过这里转发端到端加密的文字和文件。',
+                  style: TextStyle(color: muted, height: 1.5),
+                ),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: urlController,
+                  enabled: !busy,
+                  keyboardType: TextInputType.url,
+                  autocorrect: false,
+                  decoration: InputDecoration(
+                    labelText: '中转服务地址',
+                    hintText: 'wss://relay.example.com',
+                    errorText: error,
+                    prefixIcon: const Icon(Icons.link_rounded),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  controller.relayConnected
+                      ? '当前已连接。清空地址并保存可以关闭公网中转。'
+                      : '正式公网地址必须使用 wss://；ws:// 仅用于本机测试。',
+                  style: const TextStyle(color: muted, fontSize: 12),
+                ),
+                if (controller.relayError != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    controller.relayError!,
+                    style: const TextStyle(
+                      color: Color(0xFFB63E36),
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: busy ? null : () => Navigator.pop(dialogContext),
+              child: const Text('取消'),
+            ),
+            FilledButton.icon(
+              onPressed: busy
+                  ? null
+                  : () async {
+                      setDialogState(() {
+                        busy = true;
+                        error = null;
+                      });
+                      final result = await controller.configureRelay(
+                        urlController.text,
+                      );
+                      if (!dialogContext.mounted) return;
+                      if (result == null) {
+                        Navigator.pop(dialogContext);
+                      } else {
+                        setDialogState(() {
+                          busy = false;
+                          error = result;
+                        });
+                      }
+                    },
+              icon: busy
+                  ? const SizedBox.square(
+                      dimension: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.cloud_sync_rounded),
+              label: const Text('保存并连接'),
+            ),
+          ],
+        ),
+      ),
+    );
+    urlController.dispose();
+    if (mounted && controller.relayStatus != RelayStatus.error) {
+      showMessage(
+        context,
+        controller.relayUrl.isEmpty
+            ? '已关闭公网中转'
+            : controller.relayConnected
+                ? '公网中转已连接'
+                : '已保存，正在连接公网中转',
+      );
+    }
   }
 
   Widget _warning(String text) {
@@ -218,6 +354,7 @@ class _TransferViewState extends State<TransferView> {
                 child: _DeviceTile(
                   device: device,
                   paired: controller.store.peerById(device.id) != null,
+                  relayOnly: controller.isRelayOnly(device.id),
                   selected: controller.selectedPeerId == device.id &&
                       controller.store.peerById(device.id) != null,
                   isDefault: controller.store.defaultPeerId == device.id,
@@ -778,6 +915,7 @@ class _DeviceTile extends StatelessWidget {
   const _DeviceTile({
     required this.device,
     required this.paired,
+    required this.relayOnly,
     required this.selected,
     required this.isDefault,
     required this.onTap,
@@ -787,6 +925,7 @@ class _DeviceTile extends StatelessWidget {
 
   final DiscoveredDevice device;
   final bool paired;
+  final bool relayOnly;
   final bool selected;
   final bool isDefault;
   final VoidCallback onTap;
@@ -854,7 +993,7 @@ class _DeviceTile extends StatelessWidget {
                         const SizedBox(width: 5),
                         Flexible(
                           child: Text(
-                            '${platformLabel(device.platform)} · ${paired ? '已配对' : device.pairingOpen ? '等待配对' : '在线'}',
+                            '${platformLabel(device.platform)} · ${relayOnly ? '公网中转' : '局域网'} · ${paired ? '已配对' : device.pairingOpen ? '等待配对' : '在线'}',
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(color: muted, fontSize: 11),
                           ),

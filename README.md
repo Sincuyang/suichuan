@@ -1,40 +1,95 @@
 # 随传
 
-随传是一个局域网设备间投递工具。第一阶段覆盖 Android 手机、Android 平板和 Windows 电脑：同一 Wi-Fi 下自动发现设备，配对后加密发送文字、图片、视频和任意文件。
+随传是面向 Android 手机、Android 平板和 Windows 电脑的加密文件投递工具。它既可以在同一 Wi-Fi 下高速直连，也可以通过自托管的公网加密中转，在校园网客户端隔离、蜂窝网络或不同网络之间发送文字、图片、视频和任意文件。
 
 ## 立即下载
 
-- **vivo / Android 手机和平板（推荐）**：[下载 arm64 APK](https://github.com/Sincuyang/suichuan/releases/download/v1.0.0/suichuan-android-arm64-v1.0.0.apk)
-- **Windows 电脑**：[下载 Windows x64 发布包](https://github.com/Sincuyang/suichuan/releases/download/v1.0.0/suichuan-windows-x64-v1.0.0.zip)
-- **较旧的 32 位 Android 设备**：[下载 armv7 APK](https://github.com/Sincuyang/suichuan/releases/download/v1.0.0/suichuan-android-armv7-v1.0.0.apk)
-- [查看 v1.0.0 发布说明](https://github.com/Sincuyang/suichuan/releases/tag/v1.0.0)
+- **vivo / Android 手机和平板（推荐）**：[下载 v1.1.0 arm64 APK](https://github.com/Sincuyang/suichuan/releases/download/v1.1.0/suichuan-android-arm64-v1.1.0.apk)
+- **Windows 电脑**：[下载 v1.1.0 Windows x64 发布包](https://github.com/Sincuyang/suichuan/releases/download/v1.1.0/suichuan-windows-x64-v1.1.0.zip)
+- **较旧的 32 位 Android 设备**：[下载 v1.1.0 armv7 APK](https://github.com/Sincuyang/suichuan/releases/download/v1.1.0/suichuan-android-armv7-v1.1.0.apk)
+- [查看 v1.1.0 发布说明](https://github.com/Sincuyang/suichuan/releases/tag/v1.1.0)
+
+> 校园网跨网络传输需要先部署本项目提供的公网中转服务。部署后，在 App 顶部点击“公网中转”，填写 `wss://你的中转域名`。没有配置中转地址时，App 仍使用局域网直连。
 
 ## 已实现
 
-- UDP 广播与组播局域网发现，设备上线、离线和配对窗口实时更新。
+### 局域网直连
+
+- UDP 广播与组播发现同一 Wi-Fi 下的 Windows、Android 手机和平板。
 - 8 位短时配对码和二维码配对，X25519 临时密钥交换。
 - 设备专属随机密钥、AES-256-GCM 消息加密和文件分块加密。
-- 文字、图片、视频、普通文件发送；文件支持进度、暂停、继续、取消和当前任务断线续传。
-- 默认设备、星标选择和“从系统分享时自动发送”。
-- Android 系统分享目标，可接收其他应用分享的文字、单文件和多文件。
-- 备传池：接收文件自动暂存，支持图片/视频/文件分类、关键词、今天/最近 7 天/最近 30 天/自定义日期查找、置顶、1/7/30 天自动清理、批量移出或彻底删除。
-- 传输记录：按方向、类型、时间和关键词管理，支持批量清理、复制文字、打开文件、把已发送文件复制到备传池。
+- 文字、图片、视频、普通文件发送；支持进度、暂停、继续、取消和断线续传。
+- 默认设备、星标选择和 Android 系统分享自动发送。
 
-完整设计见 [docs/PHASE-1.md](docs/PHASE-1.md)。
+### 公网加密中转
 
-## 开发环境
+- 两端主动连接同一个 TLS/WSS 服务，不要求公网 IP、端口映射、UDP 或校园网允许设备互访。
+- 局域网可用时优先直连；直连失败且中转在线时自动回退。
+- 跨网络配对码和二维码配对，配对码参与 X25519/HKDF 密钥派生。
+- 文字、控制请求、确认和文件分块全部端到端加密，中转服务只转发密文。
+- 发送端断线或切换网络后自动重连，按接收端已确认的位置续传当前文件。
+- App 顶部显示公网中转状态，可随时配置、更换或关闭中转地址。
 
-- Flutter 3.50.4 / Dart 3.14.4
-- Android SDK 36、Build Tools 36.0.0、JDK 17+
-- Windows 10/11、Visual Studio 2022（仅构建 Windows 客户端需要）
+### 备传池与记录
 
-本项目所在机器的工具安装位置：
+- 接收文件自动进入备传池，支持图片、视频、文件分类，关键词和日期查找。
+- 支持置顶、1/7/30 天自动清理、批量移出和彻底删除。
+- 传输记录支持按类型、时间、方向和关键词管理，复制文字、打开文件及存入备传池。
+
+详细设计：
+
+- [第一阶段：局域网传输与备传池](docs/PHASE-1.md)
+- [第二阶段：公网加密中转](docs/PHASE-2.md)
+- [中转服务部署说明](relay/README.md)
+
+## 部署公网中转
+
+需要一台可公网访问的服务器和一个解析到该服务器的域名。安装 Docker 与 Docker Compose 后：
+
+```bash
+cd relay
+printf 'DOMAIN=relay.example.com\n' > .env
+docker compose up -d --build
+curl https://relay.example.com/healthz
+```
+
+然后在 App 顶部点击“公网中转”，填写：
+
+```text
+wss://relay.example.com
+```
+
+完整说明、端口要求和安全边界见 [relay/README.md](relay/README.md)。也提供预编译服务端：
+
+- `dist/relay/suichuan-relay-windows-amd64.exe`
+- `dist/relay/suichuan-relay-linux-amd64`
+
+Windows 可先本机运行验证：
+
+```powershell
+.\dist\relay\suichuan-relay-windows-amd64.exe -listen 127.0.0.1:8080 -data .\relay-devices.json
+```
+
+本机测试时 App 可填写 `ws://127.0.0.1:8080`。正式公网必须由 Caddy 或受信任的反向代理提供 TLS，App 会拒绝公网明文 `ws://` 地址。
+
+## 手机使用
+
+1. 两台设备打开随传。同一 Wi-Fi 下会自动出现在“附近设备”。
+2. 使用中转时，两端都配置同一个公网中转地址；在线设备会出现在同一个列表。
+3. 接收端点击二维码按钮，显示配对码；发送端输入 8 位配对码，Android 也可直接扫码。
+4. 点星标设置默认设备。开启“从系统分享时自动发送”后，在系统分享面板选择随传。
+5. 接收到的文件自动进入备传池。
+
+校园网仍需先在浏览器完成学校自己的认证，并允许访问所部署的 `wss://` 域名。中转无法绕过学校对目标域名的主动封锁。
+
+## 开发与验证
+
+工具安装位置：
 
 - Flutter：`D:\Personalsoftwareinstall\flutter`
 - Android SDK：`D:\Personalsoftwareinstall\android-sdk`
+- Go：`D:\Personalsoftwareinstall\go`
 - Gradle 缓存：`D:\Personalsoftwareinstall\gradle-cache`
-
-PowerShell 中配置环境：
 
 ```powershell
 $env:ANDROID_HOME = 'D:\Personalsoftwareinstall\android-sdk'
@@ -43,52 +98,35 @@ $env:JAVA_HOME = 'D:\devtools\jdk-21.0.2'
 $env:GRADLE_USER_HOME = 'D:\Personalsoftwareinstall\gradle-cache'
 $env:PUB_HOSTED_URL = 'https://pub.flutter-io.cn'
 $env:FLUTTER_STORAGE_BASE_URL = 'https://storage.flutter-io.cn'
-```
 
-## 运行
-
-```powershell
-& 'D:\Personalsoftwareinstall\flutter\bin\flutter.bat' pub get
-& 'D:\Personalsoftwareinstall\flutter\bin\flutter.bat' run -d windows
-& 'D:\Personalsoftwareinstall\flutter\bin\flutter.bat' run -d android
-```
-
-Windows 上 Flutter 插件工程使用符号链接，需要先在“设置 → 系统 → 开发者选项”中打开“开发人员模式”。Android 构建不需要该设置。
-
-当前工作区已经提供无需配置开发环境的构建产物：
-
-- `dist/android/suichuan-android-arm64-v1.0.0.apk`：vivo 等现代 Android 手机、平板使用。
-- `dist/android/suichuan-android-armv7-v1.0.0.apk`：较旧的 32 位 Android 设备。
-- `dist/android/suichuan-android-x86_64-v1.0.0.apk`：x86_64 模拟器。
-- `dist/windows/suichuan/suichuan.exe`：Windows 解压即用版本；整个 `suichuan` 目录需保持完整。
-- `dist/suichuan-windows-x64-v1.0.0.zip`：Windows 发布包压缩版。
-- `dist/SHA256SUMS.txt`：构建产物校验值。
-
-这些是内测开发签名包，不能直接提交应用商店；正式发布前需要生成并妥善保管独立的发布签名。
-
-本机工作区路径含中文。Android 发布包的 AOT 编译器无法读取该路径，Windows 的 CMake 也无法识别位于中文安装目录下的 MSVC，因此交付版从 `D:\Personalsoftwareinstall\build-workspaces\suichuan-windows` 的英文构建副本生成。源码改动仍以当前工作区为准；迁移工作区到纯英文路径可避免这一构建限制。
-
-## 验证
-
-```powershell
 & 'D:\Personalsoftwareinstall\flutter\bin\flutter.bat' test --no-pub
 & 'D:\Personalsoftwareinstall\flutter\bin\flutter.bat' analyze
+
+$env:GOPATH = 'D:\Personalsoftwareinstall\go-data'
+$env:GOPROXY = 'https://goproxy.cn,direct'
+Set-Location relay
+& 'D:\Personalsoftwareinstall\go\bin\go.exe' test ./...
+& 'D:\Personalsoftwareinstall\go\bin\go.exe' vet ./...
 ```
 
-集成测试会在本机启动两台独立服务，完成真实本机回环传输：配对、加密文字、700 KB 多分块文件和暂停/继续，并逐字节验证接收文件。
+Flutter 测试覆盖局域网配对、文字、700 KB 分块文件和暂停恢复；公网中转测试覆盖跨网络配对、文字、720 KB 文件、暂停、模拟发送端断线、自动重连和续传。Go 测试覆盖设备凭据、在线广播、控制消息和二进制密文转发。
 
-## 使用
+## 构建产物
 
-1. 两端连接同一 Wi-Fi 并打开随传。
-2. 接收端点击“附近设备”右上角的二维码按钮，显示配对码。
-3. 发送端点选该设备，输入 8 位配对码；Android 也可以直接扫描二维码。
-4. 点星标设置默认设备。开启“从系统分享时自动发送”后，在 vivo 系统分享面板选择随传即可投递。
-5. 接收到的文件进入“备传池”，过期规则、置顶和批量清理都在该页完成。
+- `dist/android/suichuan-android-arm64-v1.1.0.apk`
+- `dist/android/suichuan-android-armv7-v1.1.0.apk`
+- `dist/android/suichuan-android-x86_64-v1.1.0.apk`
+- `dist/windows/suichuan/suichuan.exe`
+- `dist/suichuan-windows-x64-v1.1.0.zip`
+- `dist/relay/`：Windows 与 Linux 中转服务端
+- `dist/SHA256SUMS.txt`：构建产物校验值
 
-## 第一阶段边界
+这些是内测开发签名包，不能直接提交应用商店。工作区路径含中文，Android AOT 与 Windows CMake 的发布构建在 `D:\Personalsoftwareinstall\build-workspaces\suichuan-windows` 的英文副本中完成，源码以当前工作区为准。
 
-- 不经过公网；双方不在同一局域网时无法传输。
-- 应用彻底退出后不能继续接收，Android 前台服务常驻在下一小步实现。
-- 当前任务支持断线续传；应用退出后的跨进程恢复尚未实现。
-- 浏览器临时收件页、文件夹传输、多设备并发分发、剪贴板同步不在本阶段。
-- 设备密钥当前保存在应用私有偏好存储中；发布版发布前应迁移到 Android Keystore / Windows 凭据保护。
+## 当前边界
+
+- 公网中转必须由使用者或项目维护者部署；仓库不包含可长期免费使用的公共中转。
+- 当前是单租户中转，同一中转上的在线设备名称互相可见；正式多人运营前需要账号或邀请码隔离、限流和监控。
+- 只中转在线设备，不提供离线密文暂存。
+- 应用彻底退出后不能后台接收；当前任务断线续传要求两端 App 仍在运行。
+- 设备专属密钥目前保存在应用私有偏好存储中；正式上架前应迁移到 Android Keystore 和 Windows 凭据保护。

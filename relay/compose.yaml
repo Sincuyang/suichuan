@@ -1,0 +1,34 @@
+services:
+  relay:
+    build: .
+    restart: unless-stopped
+    command:
+      - -listen
+      - :8080
+      - -data
+      - /data/devices.json
+      - -max-message-bytes
+      - "1048576"
+    volumes:
+      - relay-data:/data
+
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    depends_on:
+      - relay
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in .env first}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  relay-data:
+  caddy-data:
+  caddy-config:

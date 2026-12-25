@@ -32,6 +32,13 @@ migrate_working_dir/
 .pub/
 /build/
 /coverage/
+/relay/.env
+/relay/data/
+/relay/bin/
+/dist/android/*.apk
+/dist/windows/
+/dist/*.zip
+/dist/relay/*
 
 # Symbolication related
 app.*.symbols
