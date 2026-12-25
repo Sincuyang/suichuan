@@ -39,6 +39,11 @@ migrate_working_dir/
 /dist/windows/
 /dist/*.zip
 /dist/relay/*
+/cloudflare-transfer/.dev.vars
+/cloudflare-transfer/.wrangler/
+/cloudflare-transfer/test-output/
+/cloudflare-transfer/node_modules/
+/.wrangler/
 
 # Symbolication related
 app.*.symbols

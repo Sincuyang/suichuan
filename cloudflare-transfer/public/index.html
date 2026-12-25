@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f4f1e9">
+  <meta name="description" content="随传 Cloudflare 外网加密文件传输">
+  <title>随传 · 外网传输</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="随传外网传输首页">
+      <span class="brand-mark" aria-hidden="true">⇄</span>
+      <span><strong>随传</strong><small>CLOUDFLARE 外网传输</small></span>
+    </a>
+    <div class="status-group">
+      <span class="status-pill" id="network-status"><i></i><span>正在检查服务</span></span>
+      <span class="privacy-pill">端到端加密</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <p class="eyebrow">跨网络 · 离线可收 · 密码不离开浏览器</p>
+      <h1>不在同一网络，<br><span>也能把文件安全送到。</span></h1>
+      <p class="hero-copy">文件在本机加密后分片存入 Cloudflare，接收方稍后输入传输码和密码即可取回。云端只看到密文。</p>
+      <div class="hero-points">
+        <span>单文件无 25 MiB 限制</span>
+        <span>支持一次性销毁</span>
+        <span>手机优先</span>
+      </div>
+    </section>
+
+    <nav class="mode-tabs" aria-label="传输模式">
+      <button class="mode-tab active" id="tab-send" type="button" aria-selected="true">
+        <span>↗</span> 发送文件
+      </button>
+      <button class="mode-tab" id="tab-receive" type="button" aria-selected="false">
+        <span>↙</span> 接收文件
+      </button>
+    </nav>
+
+    <section class="panel active" id="send-panel" aria-labelledby="tab-send">
+      <div class="panel-head">
+        <div>
+          <p class="step-label">发送方</p>
+          <h2>选择文件并加密上传</h2>
+        </div>
+        <button class="text-button" id="show-last-code" type="button" hidden>上次传输码</button>
+      </div>
+
+      <div class="section-grid">
+        <label class="field">
+          <span>发送权限密钥</span>
+          <input id="admin-token" type="password" autocomplete="off" spellcheck="false" placeholder="部署时设置的 FILE_TRANSFER_ADMIN_TOKEN">
+          <small>只保存在当前标签页，用于创建和上传传输任务。</small>
+        </label>
+        <label class="field">
+          <span>传输密码</span>
+          <input id="send-password" type="password" autocomplete="new-password" minlength="6" placeholder="至少 6 位，接收方需要输入相同密码">
+          <small>仅在本机参与 PBKDF2 和 AES-GCM，不会上传。</small>
+        </label>
+        <label class="field">
+          <span>有效期</span>
+          <select id="send-expiry">
+            <option value="3600">1 小时</option>
+            <option value="86400" selected>24 小时</option>
+            <option value="259200">3 天</option>
+            <option value="604800">7 天</option>
+          </select>
+        </label>
+        <label class="check-field">
+          <input id="one-time" type="checkbox" checked>
+          <span><strong>一次性下载</strong><small>接收方完整下载并校验后，云端分片立即销毁。</small></span>
+        </label>
+      </div>
+
+      <div class="drop-zone" id="send-drop" tabindex="0" role="button" aria-label="选择要发送的文件">
+        <div class="drop-icon">＋</div>
+        <strong>点击选择文件，或把文件拖到这里</strong>
+        <span>支持多文件；每个明文分片最大 12 MiB，加密后不超过 20 MiB</span>
+        <input id="send-files" type="file" multiple hidden>
+      </div>
+      <p class="inline-message" id="send-selection-message" role="status"></p>
+
+      <div class="file-list" id="send-file-list"></div>
+
+      <div class="summary-row" id="send-summary" hidden>
+        <div><span>待发送</span><strong id="send-summary-count">0 个文件</strong></div>
+        <div><span>原始大小</span><strong id="send-summary-size">0 B</strong></div>
+        <div><span>预计密文</span><strong id="send-summary-cipher">0 B</strong></div>
+      </div>
+
+      <div class="action-block">
+        <button class="primary-button" id="start-upload" type="button">加密并开始上传</button>
+        <p>传输码会显示给接收方；请通过不同渠道告知传输密码。</p>
+      </div>
+
+      <section class="progress-card" id="send-progress-card" hidden aria-live="polite">
+        <div class="progress-head">
+          <div>
+            <span class="progress-kicker" id="send-stage">准备上传</span>
+            <h3 id="send-progress-title">正在计算文件校验值</h3>
+          </div>
+          <strong id="send-progress-percent">0%</strong>
+        </div>
+        <div class="progress-track"><i id="send-progress-bar"></i></div>
+        <p id="send-progress-detail"></p>
+        <div class="code-box" id="send-code-box" hidden>
+          <span>传输码</span>
+          <strong id="send-code">—</strong>
+          <button type="button" id="copy-send-code">复制</button>
+        </div>
+        <div class="progress-actions" id="send-progress-actions" hidden>
+          <button class="secondary-button" id="pause-upload" type="button">暂停上传</button>
+          <button class="danger-button" id="cancel-upload" type="button">取消并删除</button>
+        </div>
+      </section>
+    </section>
+
+    <section class="panel" id="receive-panel" aria-labelledby="tab-receive">
+      <div class="panel-head">
+        <div>
+          <p class="step-label">接收方</p>
+          <h2>输入传输码取回文件</h2>
+        </div>
+        <button class="text-button" id="change-code" type="button" hidden>换一个传输码</button>
+      </div>
+
+      <div class="code-entry" id="code-entry">
+        <label for="receive-code">传输码</label>
+        <div class="code-input-row">
+          <input id="receive-code" type="text" inputmode="text" maxlength="14" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="例如 K7M4P2QX9RTA">
+          <button class="primary-button" id="validate-code" type="button">查找传输</button>
+        </div>
+        <p>12 位传输码不包含容易混淆的 0、O、I、1。</p>
+      </div>
+
+      <section class="transfer-preview" id="transfer-preview" hidden>
+        <div class="preview-badges">
+          <span id="receive-status-badge">已找到传输</span>
+          <span id="receive-expiry-badge">剩余有效期</span>
+          <span id="receive-one-time-badge">一次性下载</span>
+        </div>
+
+        <div class="unlock-box" id="unlock-box" hidden>
+          <div class="lock-icon">锁</div>
+          <div>
+            <h3>传输已找到，输入密码解锁清单</h3>
+            <p>文件名称和内容仍被加密，密码验证和文件解密都只在本机发生。</p>
+          </div>
+          <div class="password-row">
+            <input id="receive-password" type="password" autocomplete="off" placeholder="输入发送方设置的传输密码">
+            <button class="primary-button" id="unlock-transfer" type="button">解锁文件清单</button>
+          </div>
+        </div>
+
+        <div id="receive-manifest" hidden>
+          <div class="manifest-head">
+            <div><span>已解锁</span><strong id="receive-file-summary">0 个文件</strong></div>
+            <div><span>总大小</span><strong id="receive-size-summary">0 B</strong></div>
+          </div>
+          <div class="file-list receive-list" id="receive-file-list"></div>
+          <div class="download-note" id="receive-download-note">
+            所有分片下载完成后会在本机合并、解密并校验 SHA-256；校验不通过不会保存文件。
+          </div>
+        </div>
+      </section>
+
+      <section class="progress-card receive-progress" id="receive-progress-card" hidden aria-live="polite">
+        <div class="progress-head">
+          <div>
+            <span class="progress-kicker">接收方</span>
+            <h3 id="receive-progress-title">准备下载</h3>
+          </div>
+          <strong id="receive-progress-percent">0%</strong>
+        </div>
+        <div class="progress-track"><i id="receive-progress-bar"></i></div>
+        <p id="receive-progress-detail"></p>
+        <div class="progress-actions" id="receive-progress-actions" hidden>
+          <button class="danger-button" id="cancel-download" type="button">取消下载</button>
+        </div>
+      </section>
+
+      <div class="mobile-actions" id="receive-actions-mobile" hidden>
+        <button class="primary-button" id="download-all-mobile" type="button">下载全部并校验</button>
+      </div>
+    </section>
+
+    <section class="security-strip">
+      <article><span>01</span><h3>本地加密</h3><p>PBKDF2-SHA256 派生 AES-256-GCM 密钥，密码从不上传。</p></article>
+      <article><span>02</span><h3>分片续传</h3><p>密文按 12 MiB 明文分片，单值始终低于 KV 25 MiB 上限。</p></article>
+      <article><span>03</span><h3>限时销毁</h3><p>过期自动清理；一次性下载成功后立即删除全部分片。</p></article>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <footer>随传 File Transfer · Cloudflare Workers + D1 + KV</footer>
+</body>
+</html>

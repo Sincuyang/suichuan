@@ -11,6 +11,21 @@
 
 > 校园网跨网络传输需要先部署本项目提供的公网中转服务。部署后，在 App 顶部点击“公网中转”，填写 `wss://你的中转域名`。没有配置中转地址时，App 仍使用局域网直连。
 
+## Cloudflare 外网传输（无需同时在线）
+
+项目新增了独立的浏览器页面，与局域网直连和 Go WebSocket 中转分开使用。发送方加密上传后可以关闭页面，接收方稍后通过传输码和密码下载：
+
+[打开随传 Cloudflare 外网传输](https://file-transfer.sincuyang-life-workshop.workers.dev)
+
+- Workers、D1、KV 均为独立资源，不复用 Life Workshop 的数据库、KV 或同步密钥。
+- 密码只在本机参与 PBKDF2-SHA256，文件只以 AES-256-GCM 密文上传。
+- 明文按 12 MiB 分片，密文单片低于 20 MiB，支持超过 25 MiB 的文件和多文件。
+- 支持上传暂停、继续、取消、传输码复制、剩余有效期、一次性下载后销毁。
+- 接收方先验证传输码，再输入密码解锁文件清单；下载、解密、SHA-256 校验完成后才保存并触发一次性销毁。
+- 当前网络直接访问 `workers.dev` 会超时；本机系统代理下已通过部署后的真实 Worker 验收。正式分享前应给 Worker 绑定自定义域名。
+
+实现、API、限制和部署测试说明见 [cloudflare-transfer/README.md](cloudflare-transfer/README.md)。
+
 ## 已实现
 
 ### 局域网直连

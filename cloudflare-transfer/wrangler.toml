@@ -1,0 +1,23 @@
+name = "file-transfer"
+main = "src/index.js"
+compatibility_date = "2026-05-03"
+workers_dev = true
+preview_urls = false
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/v1/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "file-transfer-db"
+database_id = "35c9e5c9-a442-4c39-a311-8c5f4ac76e90"
+
+[[kv_namespaces]]
+binding = "FILES"
+id = "af9f6702717f444a813f33672ec3c921"
+
+[triggers]
+crons = ["*/15 * * * *"]

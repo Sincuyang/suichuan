@@ -1,0 +1,15 @@
+{
+  "name": "suichuan-cloudflare-transfer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test test/crypto.test.mjs test/worker.integration.test.mjs",
+    "test:e2e": "node test/browser.e2e.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.1"
+  }
+}
