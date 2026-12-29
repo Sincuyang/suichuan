@@ -1,11 +1,13 @@
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:suichuan/src/app_controller.dart';
 import 'package:suichuan/src/app_shell.dart';
 import 'package:suichuan/src/crypto_service.dart';
+import 'package:suichuan/src/history_view.dart';
 import 'package:suichuan/src/models.dart';
 import 'package:suichuan/src/persistent_store.dart';
 
@@ -36,6 +38,183 @@ void main() {
     }
   });
   tearDown(() => controller.dispose());
+
+  test('拖入多个文件保留文字，跳过重复、目录和失效路径，确认后才排队', () async {
+    final root = await Directory.systemTemp.createTemp('suichuan-drop-');
+    addTearDown(() => root.delete(recursive: true));
+    final a = await File('${root.path}/截图 你好.png').writeAsBytes([1, 2, 3]);
+    final b = await File('${root.path}/报告.zip').create();
+    await store.setMembers({'phone'});
+    await store.setAutoSendDefault(true);
+    controller.setComposerText('附上原件');
+    final summary = await controller.addDroppedFiles([
+      a.path,
+      root.path,
+      '${root.path}/missing.txt',
+      a.path,
+      b.path,
+    ]);
+    expect(summary, contains('已添加 2 个'));
+    expect(summary, contains('1 个重复'));
+    expect(summary, contains('2 个文件夹或不可用项'));
+    expect(controller.draftFiles.first.kind, TransferKind.image);
+    expect(controller.draftFiles.first.size, 3);
+    expect(controller.draftFiles.last.size, 0);
+    expect(controller.composerText, '附上原件');
+    await controller.addDroppedFiles([a.path, b.path]);
+    expect(controller.draftFiles, hasLength(2));
+    expect(store.history, isEmpty);
+    controller.removeDraftFile(controller.draftFiles.last.id);
+    expect(await b.exists(), isTrue);
+    expect(await controller.enqueueInbox(), isNull);
+    expect(store.history, hasLength(2));
+    expect(store.history.map((r) => r.filePath), contains(a.path));
+    expect(
+      store.history.every((r) => r.status == TransferStatus.queued),
+      isTrue,
+    );
+    expect(controller.draftFiles, isEmpty);
+    expect(await a.readAsBytes(), [1, 2, 3]);
+  });
+
+  testWidgets('Windows 拖入、离开和松开时更新提示与待发送列表', (tester) async {
+    const codec = StandardMethodCodec();
+    Future<void> send(String event, Object data) async {
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        'suichuan/drop',
+        codec.encodeMethodCall(MethodCall(event, data)),
+        null,
+      );
+    }
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ListenableBuilder(
+          listenable: controller,
+          builder: (_, _) => AppShell(controller: controller),
+        ),
+      ),
+    );
+    await send('hover', true);
+    await tester.pump();
+    expect(find.text('松开以添加文件'), findsOneWidget);
+    await send('hover', false);
+    await tester.pump();
+    expect(find.text('松开以添加文件'), findsNothing);
+    expect(controller.draftFiles, isEmpty);
+    await send('hover', true);
+    await tester.pump();
+    await tester.runAsync(
+      () => send('drop', [File('pubspec.yaml').absolute.path]),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('松开以添加文件'), findsNothing);
+    expect(find.text('pubspec.yaml'), findsOneWidget);
+    expect(store.history, isEmpty);
+    expect(tester.takeException(), isNull);
+  }, skip: !Platform.isWindows);
+
+  TransferRecord sentFile(String path) => TransferRecord(
+    id: 'sent',
+    peerId: 'phone',
+    peerName: 'phone',
+    createdAt: DateTime.now(),
+    direction: TransferDirection.sent,
+    status: TransferStatus.completed,
+    kind: TransferKind.file,
+    filePath: path,
+    fileName: '资料 1.zip',
+  );
+
+  test('复制已发送文件使用原生文件剪贴板，原件丢失或未送达时不写入', () async {
+    final root = await Directory.systemTemp.createTemp('suichuan-clipboard-');
+    addTearDown(() => root.delete(recursive: true));
+    final source = await File('${root.path}/资料 1.zip').writeAsString('sent');
+    final record = sentFile(source.path);
+    const channel = MethodChannel('suichuan/files');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    expect(await controller.copyFile(record), startsWith('文件已复制'));
+    expect(calls.single.method, 'copyFile');
+    expect(calls.single.arguments, source.absolute.path);
+    expect(
+      await controller.copyFile(record.copyWith(status: TransferStatus.failed)),
+      '文件不可用',
+    );
+    await source.delete();
+    expect(await controller.copyFile(record), contains('移动'));
+    expect(calls, hasLength(1));
+  });
+
+  test('选择另存目录，取消不落盘，同名自动编号且不改源文件', () async {
+    final root = await Directory.systemTemp.createTemp('suichuan-save-');
+    addTearDown(() => root.delete(recursive: true));
+    final source = await File('${root.path}/资料 1.zip').writeAsString('sent');
+    final dest = await Directory('${root.path}/保存 位置').create();
+    final record = sentFile(source.path);
+    expect(
+      await controller.saveCopy(record, chooseDirectory: () async => null),
+      isNull,
+    );
+    expect(await dest.list().isEmpty, isTrue);
+    final existing = await File('${dest.path}/资料 1.zip').writeAsString('old');
+    final result = await controller.saveCopy(
+      record,
+      chooseDirectory: () async => dest.uri,
+    );
+    expect(result, contains('资料 1 (1).zip'));
+    expect(await File('${dest.path}/资料 1 (1).zip').readAsString(), 'sent');
+    expect(await existing.readAsString(), 'old');
+    expect(await source.readAsString(), 'sent');
+    expect(
+      await controller.saveCopy(
+        record,
+        chooseDirectory: () async {
+          await source.delete();
+          return dest.uri;
+        },
+      ),
+      contains('移动'),
+    );
+    expect(await dest.list().length, 2);
+  });
+
+  testWidgets('已发送文件在窄屏首页、投递详情和历史记录提供文件操作', (tester) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    store.upsertRecord(sentFile('test.zip'));
+    await tester.pumpWidget(
+      MaterialApp(home: AppShell(controller: controller)),
+    );
+    expect(find.byTooltip('复制文件'), findsOneWidget);
+    await tester.tap(find.byTooltip('详情与删除'));
+    await tester.pumpAndSettle();
+    expect(find.text('复制文件'), findsOneWidget);
+    expect(find.text('另存到本机'), findsOneWidget);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    expect(store.history, hasLength(1));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: HistoryView(controller: controller)),
+      ),
+    );
+    await tester.ensureVisible(find.byTooltip('记录操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('记录操作'));
+    await tester.pumpAndSettle();
+    expect(find.text('复制文件'), findsOneWidget);
+    expect(find.text('另存到本机'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   test('重启不自动发送暂停、取消、过期或非成员的文件，只清理本次中断的接收碎片', () async {
     await store.setMembers({'phone'});
     final root = await Directory.systemTemp.createTemp('suichuan-recovery-');

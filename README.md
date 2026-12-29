@@ -2,24 +2,30 @@
 
 在 Android 手机、平板和 Windows 电脑之间传文字、照片、视频和大文件。无需注册或登录，同一 Wi-Fi 下配对后就能直传。收发内容集中在一个可搜索的收件箱，临时文件到期自动清理。
 
-## 下载 v2.0.3
+## 下载 v2.0.5
 
-> **Android 启动修复**　如果 v2.0.2 一直显示「正在准备局域网传输」，请下载下方 APK 直接覆盖安装。请勿先卸载或清除应用数据。修复版恢复了缺失的本地存储等插件注册。
+Windows 现在可以把一组文件拖进随传，核对收件设备后一次发送。已送达和已接收的文件都能复制，Windows 另存时还可以选择目标文件夹。
 
 | 设备 | 下载 | 安装方式 |
 | --- | --- | --- |
-| Android 7.0 及以上，ARM64 | [下载 APK · 25.2 MiB](https://github.com/Sincuyang/suichuan/releases/download/v2.0.3/suichuan-2.0.3-arm64.apk) | 打开 APK 安装。使用此前同签名版本的用户可直接更新 |
-| Windows x64 | [下载 ZIP · 12.4 MiB](https://github.com/Sincuyang/suichuan/releases/download/v2.0.3/suichuan-2.0.3-x64.zip) | 完整解压到新目录，运行 `suichuan.exe`，保留同目录的 DLL 和 data 文件夹 |
+| Android 7.0 及以上，ARM64 | [下载 APK · 25.2 MiB](https://github.com/Sincuyang/suichuan/releases/download/v2.0.5/suichuan-2.0.5-arm64.apk) | 打开 APK 安装。更新时直接覆盖同签名旧版，请勿先卸载或清除应用数据 |
+| Windows x64 | [下载 ZIP · 12.4 MiB](https://github.com/Sincuyang/suichuan/releases/download/v2.0.5/suichuan-2.0.5-x64.zip) | 完整解压到新目录，运行 `suichuan.exe`，保留同目录的 DLL 和 data 文件夹 |
 
-[本版更新说明](https://github.com/Sincuyang/suichuan/releases/tag/v2.0.3) · [SHA-256 校验值](https://github.com/Sincuyang/suichuan/releases/download/v2.0.3/SHA256SUMS.txt) · [所有历史版本](https://github.com/Sincuyang/suichuan/releases)
+[本版更新说明](https://github.com/Sincuyang/suichuan/releases/tag/v2.0.5) · [SHA-256 校验值](https://github.com/Sincuyang/suichuan/releases/download/v2.0.5/SHA256SUMS.txt) · [所有历史版本](https://github.com/Sincuyang/suichuan/releases)
 
-建议两端一起升级。本版 Android 安装包沿用开发签名，仅供直接安装体验。旧款 32 位 Android 设备可从 [v1.2.1](https://github.com/Sincuyang/suichuan/releases/tag/v1.2.1) 下载 ARMv7 版本，该版本不含新版收件箱和后台保护。
+建议两端一起升级。Android 安装包沿用 GitHub v2.0.3 的开发签名，仅供直接安装体验。如果系统提示签名冲突，请保留原应用和数据，先核对安装包来源。旧款 32 位 Android 设备可从 [v1.2.1](https://github.com/Sincuyang/suichuan/releases/tag/v1.2.1) 下载 ARMv7 版本，该版本不含新版收件箱和后台保护。
 
 ## 第一次发送
 
 1. **配对。** 两台设备连上同一 Wi-Fi 并打开随传。点「配对设备」或「更多 → 配对与单独发送」，一端显示配对码，另一端输入 8 位配对码或用 Android 扫码。自动发现失败时，可在该页面手动输入对方显示的 `IP:端口`。
 2. **选择收件设备。** 回到首页，点「关联设备」、在线数量或「更多 → 共享设备」，勾选要发往的设备。每台发送设备分别设置。临时配对的设备不会自动加入，收到的内容也不会继续转发。
 3. **发送。** 输入文字或点加号添加文件，核对底部「发往」名单后点蓝色箭头。对方离线时，任务先保存在本机。双方重新上线且能连接时再投递，送达前请勿移动或修改原文件。
+
+### Windows 拖放发送
+
+从桌面或资源管理器选中一个或多个文件，拖到随传窗口。看到「松开以添加文件」时松开鼠标，文件就会出现在输入框上方。已有文字会保留，同一路径的文件只添加一次。拖错了可以点文件旁的叉号移除，原文件会保留。
+
+**松开鼠标不会自动发送。** 核对底部「发往」名单后，点蓝色箭头发送。要发送整个文件夹，请使用「更多 → 配对与单独发送」中的文件夹功能，或先压缩再拖入。
 
 <details>
 <summary>查看共享收件箱示例</summary>
@@ -32,7 +38,12 @@
 
 新安装默认保留 3 天，升级保留已有设置。首页可更改保留时间。到期清理会移除未置顶的临时文件、新收件箱记录和待发任务。发送原件、另存副本和正在传输的项目会保留。各设备独立管理自己的文件。
 
-需要长期保存时，点接收记录旁的下载图标，另存到「随传/已保存」。在「更多」中可管理本机临时文件、查看各设备投递明细或批量删除记录。
+### 如何复制或另存文件？
+
+已送达的文件右侧有复制按钮，收到的文件右侧有下载按钮。点记录旁的「…」或长按记录，也可以选择「复制文件」或「另存到本机」。历史记录和备传池的操作菜单里也有这两项。
+
+- **复制文件**后，Windows 上可在资源管理器中按 Ctrl+V 粘贴，Android 上可粘贴到支持文件的应用。请在移动原件或清理临时文件前完成粘贴。
+- **另存到本机**时，Windows 会让你选择目标文件夹，Android 仍保存到「随传/已保存」。同名文件自动编号，取消选择不会保存。另存的副本不受临时文件清理影响。
 
 ### 熄屏或切到后台会中断吗？
 
@@ -67,6 +78,8 @@ flutter build windows --release
 ```
 
 每个新构建目录都需要先运行 `flutter pub get`，生成 Android 原生插件注册文件。发布前检查最终 APK 的注册类、存储组件和各个插件的注册标记。模拟存储的 Flutter 测试无法验证这些文件是否已打包。
+
+发布 Android 更新前，使用 Android SDK 的 `apksigner verify --print-certs` 核对安装包签名。GitHub v2.0.3 和 v2.0.5 的签名证书 SHA-256 指纹为 `8fe5873719632079b27345f3d3d0c2605231dd8d53263dd68717354ab4507c09`。下载文件本身的 SHA-256 请查看本版校验值。
 
 局域网直连使用 X25519 配对和 AES-GCM 分块加密。新版两端对 1 MiB 及以上文件协商使用 1 MiB 分块，旧版、较小文件和自托管中转保留 256 KiB 分块。支持时，Windows 和 Android 会调用本机 AES-GCM 实现。
 

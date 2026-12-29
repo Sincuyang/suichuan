@@ -122,15 +122,45 @@ extension SharedInbox on AppController {
     unawaited(drainOutbox());
   }
 
-  Future<String> saveCopy(TransferRecord r) async {
-    if (r.filePath == null || !r.inPool) return '临时文件不可用';
+  static const _fileChannel = MethodChannel('suichuan/files');
+
+  Future<String> copyFile(TransferRecord r) async {
+    if (!r.hasCompletedFile) return '文件不可用';
     final source = File(r.filePath!);
     try {
       if (!await source.exists()) return '文件已被移动或清理';
-      final directory = Directory(
-        p.join((await _ensurePoolDirectory()).parent.path, '已保存'),
-      );
-      await directory.create(recursive: true);
+      await _fileChannel.invokeMethod<void>('copyFile', source.absolute.path);
+      return Platform.isAndroid ? '文件已复制，可粘贴到支持文件的应用' : '文件已复制';
+    } on MissingPluginException {
+      return '当前平台不支持复制文件';
+    } on PlatformException {
+      return '复制失败，请检查文件权限或稍后重试';
+    } on FileSystemException {
+      return '无法读取文件';
+    }
+  }
+
+  Future<String?> saveCopy(
+    TransferRecord r, {
+    Future<Uri?> Function()? chooseDirectory,
+  }) async {
+    if (!r.hasCompletedFile) return '文件不可用';
+    final source = File(r.filePath!);
+    try {
+      if (!await source.exists()) return '文件已被移动或清理';
+      final Directory directory;
+      if (chooseDirectory != null) {
+        final uri = await chooseDirectory();
+        if (uri == null) return null;
+        if (uri.scheme != 'file') return '请选择本机文件夹';
+        directory = Directory.fromUri(uri);
+        if (!await source.exists()) return '文件已被移动或清理';
+      } else {
+        directory = Directory(
+          p.join((await _ensurePoolDirectory()).parent.path, '已保存'),
+        );
+        await directory.create(recursive: true);
+      }
       final dest = _uniqueFile(directory, p.basename(source.path));
       await dest.create(exclusive: true);
       try {
@@ -142,6 +172,10 @@ extension SharedInbox on AppController {
       return '已保存至 ${dest.path}';
     } on FileSystemException {
       return '保存失败，请检查存储空间和目录权限';
+    } on PlatformException {
+      return '无法选择保存位置，请重试';
+    } on MissingPluginException {
+      return '当前平台不支持选择保存位置';
     }
   }
 }

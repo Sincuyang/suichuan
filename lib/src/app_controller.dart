@@ -5,7 +5,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart'
-    show MissingPluginException, PlatformException;
+    show MethodChannel, MissingPluginException, PlatformException;
 import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -665,6 +665,53 @@ class AppController extends ChangeNotifier {
     } catch (_) {
       return '无法打开文件选择器';
     }
+  }
+
+  // Dropping files is like picking them, not an Android share intent: even
+  // when auto-send is enabled, the user reviews this batch before sending.
+  Future<String> addDroppedFiles(Iterable<String> paths) async {
+    final pending = <DraftFile>[];
+    final seen = <String>{};
+    var duplicate = 0;
+    var skipped = 0;
+    for (final path in paths) {
+      if (_disposed) return '';
+      if (!p.isAbsolute(path) || path.contains('\u0000')) {
+        skipped++;
+        continue;
+      }
+      if (!seen.add(p.canonicalize(path))) {
+        duplicate++;
+        continue;
+      }
+      final stat = await FileStat.stat(path);
+      if (stat.type != FileSystemEntityType.file) {
+        skipped++;
+        continue;
+      }
+      final name = p.basename(path);
+      pending.add(DraftFile(
+        id: crypto.randomHex(12),
+        path: path,
+        name: name,
+        size: stat.size,
+        kind: _kindFromName(name, mimeType: null),
+      ));
+    }
+    if (_disposed) return '';
+    // Check again at commit time, in case another drop finished during stat.
+    final existing = _draftFiles.map((d) => p.canonicalize(d.path)).toSet();
+    final before = _draftFiles.length;
+    _draftFiles.addAll(pending.where((d) => !existing.contains(p.canonicalize(d.path))));
+    final added = _draftFiles.length - before;
+    duplicate += pending.length - added;
+    if (added > 0) notifyListeners();
+    if (added == 0 && duplicate == 0) return '请拖入可用的文件，文件夹请先打包';
+    return [
+      if (added > 0) '已添加 $added 个文件，确认后点发送',
+      if (duplicate > 0) '已跳过 $duplicate 个重复文件',
+      if (skipped > 0) '已跳过 $skipped 个文件夹或不可用项',
+    ].join(' · ');
   }
 
   Future<String?> pickFolder() async {

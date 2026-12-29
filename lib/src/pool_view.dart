@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:open_filex/open_filex.dart';
 
 import 'app_controller.dart';
+import 'file_actions.dart';
 import 'models.dart';
 import 'ui_helpers.dart';
 
@@ -468,6 +469,7 @@ class _PoolViewState extends State<PoolView> {
                 tooltip: '更多操作',
                 onSelected: (value) => _singleAction(record, value),
                 itemBuilder: (_) => [
+                  if (record.hasCompletedFile) ...fileMenuItems,
                   PopupMenuItem(
                     value: 'pin',
                     child: Text(record.poolPinned ? '取消置顶' : '置顶，防止自动清理'),
@@ -510,7 +512,9 @@ class _PoolViewState extends State<PoolView> {
   }
 
   Future<void> _singleAction(TransferRecord record, String value) async {
-    if (value == 'pin') {
+    if (value == 'copyFile' || value == 'saveFile') {
+      await runFileAction(context, controller, record, value);
+    } else if (value == 'pin') {
       await controller.setPoolPinned({record.id}, !record.poolPinned);
     } else if (value == 'remove') {
       await controller.removeFromPool({record.id}, deleteRecords: false);

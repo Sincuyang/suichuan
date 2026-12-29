@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 
 import 'app_controller.dart';
+import 'file_actions.dart';
 import 'models.dart';
 import 'ui_helpers.dart';
 
@@ -441,15 +442,12 @@ class _HistoryViewState extends State<HistoryView> {
       itemBuilder: (_) => [
         if (record.kind == TransferKind.text)
           const PopupMenuItem(value: 'copy', child: Text('复制文字')),
-        if (record.kind != TransferKind.text &&
-            record.status == TransferStatus.completed &&
-            record.filePath != null)
+        if (record.hasCompletedFile) ...[
           const PopupMenuItem(value: 'open', child: Text('打开文件')),
-        if (record.kind != TransferKind.text &&
-            record.status == TransferStatus.completed &&
-            !record.inPool &&
-            record.filePath != null)
-          const PopupMenuItem(value: 'pool', child: Text('存入备传池')),
+          ...fileMenuItems,
+          if (!record.inPool)
+            const PopupMenuItem(value: 'pool', child: Text('存入备传池')),
+        ],
         const PopupMenuDivider(),
         const PopupMenuItem(value: 'delete', child: Text('删除这条记录')),
       ],
@@ -460,6 +458,8 @@ class _HistoryViewState extends State<HistoryView> {
     if (value == 'copy') {
       await Clipboard.setData(ClipboardData(text: record.text ?? ''));
       if (mounted) showMessage(context, '文字已复制');
+    } else if (value == 'copyFile' || value == 'saveFile') {
+      await runFileAction(context, controller, record, value);
     } else if (value == 'open') {
       final path = record.filePath;
       if (path == null || !await File(path).exists()) {

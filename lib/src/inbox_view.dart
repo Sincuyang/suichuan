@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:open_filex/open_filex.dart';
 
 import 'app_controller.dart';
+import 'file_actions.dart';
 import 'models.dart';
 import 'ui_helpers.dart';
 
@@ -498,6 +499,8 @@ class _InboxState extends State<InboxView> {
                   ? '换个关键词或分类试试'
                   : start
                   ? '首次配对后，选择要共享的设备'
+                  : Platform.isWindows
+                  ? '将文件拖到窗口，或在下方输入文字'
                   : '粘贴文字或添加文件，即可发送',
               textAlign: TextAlign.center,
               style: const TextStyle(color: muted),
@@ -518,6 +521,7 @@ class _InboxState extends State<InboxView> {
 
   Widget _row(List<TransferRecord> group) {
     final r = group.first;
+    final file = group.where((e) => e.hasCompletedFile).firstOrNull;
     final text = r.kind == TransferKind.text;
     final incoming = r.direction == TransferDirection.received;
     final done = group
@@ -671,13 +675,18 @@ class _InboxState extends State<InboxView> {
                     },
                     icon: const Icon(Icons.copy_rounded, color: teal, size: 21),
                   )
-                else if (r.inPool)
+                else if (file != null && !incoming)
+                  IconButton(
+                    tooltip: '复制文件',
+                    onPressed: () =>
+                        runFileAction(context, c, file, 'copyFile'),
+                    icon: const Icon(Icons.copy_rounded, color: teal, size: 21),
+                  )
+                else if (file != null)
                   IconButton(
                     tooltip: '另存到本机',
-                    onPressed: () async {
-                      final message = await c.saveCopy(r);
-                      if (mounted) showMessage(context, message);
-                    },
+                    onPressed: () =>
+                        runFileAction(context, c, file, 'saveFile'),
                     icon: const Icon(Icons.download_rounded, color: teal),
                   ),
                 if (active == null)
@@ -729,7 +738,8 @@ class _InboxState extends State<InboxView> {
   }
 
   Future<void> _details(List<TransferRecord> group) async {
-    final remove = await showDialog<bool>(
+    final file = group.where((e) => e.hasCompletedFile).firstOrNull;
+    final action = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('投递详情'),
@@ -739,6 +749,21 @@ class _InboxState extends State<InboxView> {
           children: [
             for (final e in group)
               Text('${e.peerName} · ${statusLabel(e.status)}'),
+            if (file != null) ...[
+              const Divider(),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.copy_rounded),
+                title: const Text('复制文件'),
+                onTap: () => Navigator.pop(context, 'copyFile'),
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.download_rounded),
+                title: const Text('另存到本机'),
+                onTap: () => Navigator.pop(context, 'saveFile'),
+              ),
+            ],
             const SizedBox(height: 14),
             Text(
               group.first.inPool
@@ -755,13 +780,17 @@ class _InboxState extends State<InboxView> {
           ),
           if (!group.any((r) => r.isActive))
             TextButton(
-              onPressed: () => Navigator.pop(context, true),
+              onPressed: () => Navigator.pop(context, 'delete'),
               child: const Text('确认删除', style: TextStyle(color: Colors.red)),
             ),
         ],
       ),
     );
-    if (remove != true || !mounted) return;
+    if (action == null || !mounted) return;
+    if (action != 'delete') {
+      if (file != null) await runFileAction(context, c, file, action);
+      return;
+    }
     if (group.any((r) => c.store.recordById(r.id)?.isActive == true)) {
       showMessage(context, '正在投递，请先取消');
       return;
@@ -837,15 +866,15 @@ class _InboxState extends State<InboxView> {
                   readOnly: _busy,
                   minLines: 1,
                   maxLines: 3,
-                  decoration: const InputDecoration(
+                  decoration: InputDecoration(
                     isDense: true,
-                    hintText: '输入或粘贴文字',
+                    hintText: Platform.isWindows ? '输入文字或拖入文件' : '输入或粘贴文字',
                     fillColor: cream,
-                    contentPadding: EdgeInsets.symmetric(
+                    contentPadding: const EdgeInsets.symmetric(
                       horizontal: 14,
                       vertical: 12,
                     ),
-                    enabledBorder: OutlineInputBorder(
+                    enabledBorder: const OutlineInputBorder(
                       borderSide: BorderSide.none,
                       borderRadius: BorderRadius.all(Radius.circular(19)),
                     ),

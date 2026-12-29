@@ -1,2 +1,2 @@
-a28288e0d7bdfb4103a5c327168f9947fa35021b29cd2498bb92375bf22776bc  suichuan-2.0.3-arm64.apk
-dd1fbdf2134adfc78aa533dd4d8bdd1cda7b8c6027b297ffd8222306bcee843c  suichuan-2.0.3-x64.zip
+d8a6c1807b60ab603151fc0d77a4dc2f5a01756bf03eca8bd3bf59438bf20cc9  suichuan-2.0.5-arm64.apk
+d3efdd505e54dde75e5edd21ae8ded969a7ee154bdd5e3dc0cc26d1a2379c7e1  suichuan-2.0.5-x64.zip

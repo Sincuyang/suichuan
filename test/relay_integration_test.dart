@@ -238,7 +238,10 @@ class _FakeRelay {
   }
 
   Future<void> close() async {
-    for (final socket in sockets.values.toList()) {
+    // Disconnect callbacks must not broadcast to other closing sockets.
+    final closing = sockets.values.toList();
+    sockets.clear();
+    for (final socket in closing) {
       await socket.close();
     }
     await http.close(force: true);

@@ -231,6 +231,11 @@ class TransferRecord {
   final int? sourceModified;
   final String? batchId;
 
+  bool get hasCompletedFile =>
+      status == TransferStatus.completed &&
+      kind != TransferKind.text &&
+      filePath?.isNotEmpty == true;
+
   bool get isTerminal =>
       status == TransferStatus.completed ||
       status == TransferStatus.failed ||
