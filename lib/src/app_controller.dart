@@ -17,7 +17,10 @@ import 'pairing.dart';
 import 'persistent_store.dart';
 import 'relay_service.dart';
 import 'transfer_client.dart';
+import 'transfer_guard.dart';
 import 'transfer_server.dart';
+
+part 'outbox.dart';
 
 class DraftFile {
   const DraftFile({
@@ -44,6 +47,8 @@ class AppController extends ChangeNotifier {
 
   final CryptoService crypto;
   final PersistentStore store;
+  TransferGuard? _guard;
+  TransferGuard? get guard => _guard;
   PairingSessionHolder pairing = PairingSessionHolder();
   TransferServer? _server;
   DiscoveryService? _discovery;
@@ -52,6 +57,7 @@ class AppController extends ChangeNotifier {
   Timer? _pruneTimer;
   Timer? _pairingTimer;
   Timer? _poolTimer;
+  bool _draining = false;
   bool _initialized = false;
   bool _disposed = false;
   String? _initializationError;
@@ -91,37 +97,84 @@ class AppController extends ChangeNotifier {
   String get relayUrl => _relay?.url ?? store.relayUrl;
   bool get relayConnected => _relay?.isConnected ?? false;
 
-  Future<void> initialize() async {
+  Future<void> initialize({
+    Directory? receiveDirectory,
+    bool discover = true,
+  }) async {
     if (_initialized) return;
     await store.load();
-    store.addListener(_relayStoreChange);
-    final identityKeyPair = await crypto.newEphemeralKeyPair();
-    final identityPublicKey = await crypto.publicKeyOf(identityKeyPair);
-    await store.saveIdentityPublicKey(base64Url.encode(identityPublicKey.bytes));
+    if (_disposed) return;
+    if (Platform.isAndroid) {
+      _guard = TransferGuard(store, _storeChanged)..attach();
+    }
+    store.addListener(_storeChanged);
+    // Pairing creates its own short-lived key when explicitly started.
+    // The inbox only needs local state, not a socket or a discovery round.
+    notifyListeners();
     _client = TransferClient(crypto: crypto, localDeviceId: store.identity.id)
       ..localName = store.identity.name;
-    _poolDirectory = await _resolvePoolDirectory();
+    _poolDirectory = receiveDirectory;
+    // Only reclaim the specific incomplete uploads journaled by this install.
+    // Never scan the user's downloads or infer ownership from a suffix alone.
+    for (final r in store.history) {
+      if (r.direction != TransferDirection.received ||
+          r.status != TransferStatus.failed ||
+          r.partialId == null ||
+          r.filePath == null ||
+          !RegExp(r'^[a-f0-9]{32}$').hasMatch(r.partialId!)) {
+        continue;
+      }
+      final pool = await _preparePool();
+      if (p.equals(p.dirname(r.filePath!), pool.path)) {
+        await _deleteFileQuietly('${r.filePath}.${r.partialId}.part');
+      }
+    }
+    if (_disposed) return;
     final server = TransferServer(
       crypto: crypto,
       store: store,
       pairing: pairing,
       receiveDirectory: _ensurePoolDirectory,
     );
-    await server.start();
-    _server = server;
-    final discovery = DiscoveryService(
-      deviceId: store.identity.id,
-      name: store.identity.name,
-      platform: currentPlatform(),
-      onDevice: _onDeviceSeen,
-    );
     try {
-      await discovery.start(transferPort: server.port);
-      _discovery = discovery;
-    } catch (error) {
-      _initializationError = '无法监听局域网发现端口：$error';
+      await server.start();
+      _server = server;
+    } on SocketException {
+      _initializationError = '无法启动局域网接收，请检查网络权限后重启随传';
     }
-    localAddresses = await localIpv4Addresses();
+    await _preparePool();
+    if (_disposed) {
+      await server.close();
+      return;
+    }
+    if (discover && _server != null) {
+      final discovery = DiscoveryService(
+        deviceId: store.identity.id,
+        name: store.identity.name,
+        platform: currentPlatform(),
+        onDevice: _onDeviceSeen,
+      );
+      final addresses = localIpv4Addresses();
+      try {
+        await discovery.start(transferPort: server.port);
+        _discovery = discovery;
+      } catch (error) {
+        _initializationError = '无法监听局域网发现端口：$error';
+      }
+      localAddresses = await addresses;
+      if (_disposed) {
+        await discovery.stop();
+        return;
+      }
+      final session = currentPairing;
+      if (session != null) {
+        discovery.setPairingOffer(
+          sessionId: session.id,
+          publicKey: base64.encode(session.publicKey.bytes),
+          expiresAt: session.expiresAt,
+        );
+      }
+    }
     final relay = RelayService(
       crypto: crypto,
       store: store,
@@ -130,6 +183,7 @@ class AppController extends ChangeNotifier {
     )..addListener(_relayChanged);
     _relay = relay;
     unawaited(relay.configure(store.relayUrl));
+    if (currentPairing != null) relay.publishPairing(currentPairing);
     if (_selectedPeerIds.isEmpty && store.defaultPeerId != null) {
       _selectedPeerIds.add(store.defaultPeerId!);
     }
@@ -142,8 +196,14 @@ class AppController extends ChangeNotifier {
       (_) => unawaited(cleanupExpiredPool()),
     );
     _initialized = true;
-    await cleanupExpiredPool(notify: false);
     if (!_disposed) notifyListeners();
+    await cleanupExpiredPool(notify: false);
+    unawaited(drainOutbox());
+  }
+
+  Future<Directory>? _poolPath;
+  Future<Directory> _preparePool() async {
+    return _poolDirectory ??= await (_poolPath ??= _resolvePoolDirectory());
   }
 
   Future<Directory> _resolvePoolDirectory() async {
@@ -156,32 +216,45 @@ class AppController extends ChangeNotifier {
   }
 
   Future<Directory> _ensurePoolDirectory() async {
-    final directory = _poolDirectory ??= await _resolvePoolDirectory();
+    final directory = await _preparePool();
     await directory.create(recursive: true);
     return directory;
   }
 
-  void _relayStoreChange() {
+  void _storeChanged() {
     if (!_disposed) notifyListeners();
   }
 
   void _relayChanged() {
+    if (relayConnected) unawaited(drainOutbox());
     if (!_disposed) notifyListeners();
   }
 
   void _onDeviceSeen(DiscoveredDevice device) {
+    final previous = _discovered[device.id];
     _discovered[device.id] = device;
+    // Broadcast and multicast may report the same peer several times.
+    // Update lastSeen for expiry without rebuilding the entire inbox.
+    if (previous != null &&
+        previous.address == device.address &&
+        previous.port == device.port &&
+        previous.name == device.name &&
+        previous.platform == device.platform &&
+        previous.pairingSession == device.pairingSession &&
+        previous.pairingPublicKey == device.pairingPublicKey &&
+        previous.pairingExpiresAt == device.pairingExpiresAt) {
+      return;
+    }
+    if (_initialized && store.members.contains(device.id)) {
+      unawaited(drainOutbox());
+    }
     if (!_disposed) notifyListeners();
   }
 
   void _pruneDevices() {
-    final threshold = DateTime.now().subtract(
-      const Duration(seconds: 10),
-    );
+    final threshold = DateTime.now().subtract(const Duration(seconds: 10));
     final before = _discovered.length;
-    _discovered.removeWhere(
-      (_, device) => device.lastSeen.isBefore(threshold),
-    );
+    _discovered.removeWhere((_, device) => device.lastSeen.isBefore(threshold));
     if (before != _discovered.length && !_disposed) notifyListeners();
   }
 
@@ -216,8 +289,7 @@ class AppController extends ChangeNotifier {
   bool isOnline(String peerId) {
     return _discovered.containsKey(peerId) ||
         _manualDevices.containsKey(peerId) ||
-        (_relay?.isConnected == true &&
-            _relay?.deviceById(peerId) != null);
+        (_relay?.isConnected == true && _relay?.deviceById(peerId) != null);
   }
 
   bool isRelayOnly(String peerId) {
@@ -303,10 +375,7 @@ class AppController extends ChangeNotifier {
     if (value.isEmpty) return '请输入另一台设备显示的 IP:端口';
     if (!value.contains('://')) value = 'http://$value';
     final uri = Uri.tryParse(value);
-    if (uri == null ||
-        uri.host.isEmpty ||
-        uri.port <= 0 ||
-        uri.port > 65535) {
+    if (uri == null || uri.host.isEmpty || uri.port <= 0 || uri.port > 65535) {
       return '地址格式应为 192.168.1.2:端口';
     }
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
@@ -319,7 +388,9 @@ class AppController extends ChangeNotifier {
           path: '/api/v1/info',
         ),
       );
-      final response = await request.close().timeout(const Duration(seconds: 5));
+      final response = await request.close().timeout(
+        const Duration(seconds: 5),
+      );
       final builder = BytesBuilder(copy: false);
       await for (final chunk in response.timeout(const Duration(seconds: 5))) {
         builder.add(chunk);
@@ -345,6 +416,7 @@ class AppController extends ChangeNotifier {
       );
       if (device.id == store.identity.id) return '这是本机地址，请输入另一台设备的地址';
       _manualDevices[device.id] = device;
+      unawaited(drainOutbox());
       if (!_disposed) notifyListeners();
       return null;
     } on Object {
@@ -468,25 +540,16 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<String?> pairWithCode(
-    DiscoveredDevice target,
-    String code,
-  ) async {
+  Future<String?> pairWithCode(DiscoveredDevice target, String code) async {
     final normalized = crypto.normalizePairingCode(code);
     if (normalized.length != 8) return '请输入接收端显示的 8 位配对码';
     try {
       late PairedDevice paired;
       if (target.address == 'relay') {
-        paired = await _relay!.pair(
-          target: target,
-          pairingCode: normalized,
-        );
+        paired = await _relay!.pair(target: target, pairingCode: normalized);
       } else {
         try {
-          paired = await _client!.pair(
-            target: target,
-            pairingCode: normalized,
-          );
+          paired = await _client!.pair(target: target, pairingCode: normalized);
         } on Object {
           final relayTarget = _relayTarget(target.id);
           if (relayTarget == null || !relayTarget.pairingOpen) rethrow;
@@ -683,6 +746,7 @@ class AppController extends ChangeNotifier {
     String? text,
     List<Map<String, dynamic>> files = const [],
   }) async {
+    final sharedPaths = <String>{};
     final sharedText = text?.trim();
     if (sharedText != null && sharedText.isNotEmpty) {
       _composerText = sharedText;
@@ -694,11 +758,9 @@ class AppController extends ChangeNotifier {
       if (path is! String || name is! String) continue;
       final file = File(path);
       if (!await file.exists()) continue;
-      await addDraftFile(
-        path: path,
-        name: name,
-        size: await file.length(),
-      );
+      if (_draftFiles.any((d) => d.path == path)) continue;
+      await addDraftFile(path: path, name: name, size: await file.length());
+      sharedPaths.add(path);
       if (mimeType != null) {
         final index = _draftFiles.indexWhere((draft) => draft.path == path);
         if (index >= 0) {
@@ -724,9 +786,11 @@ class AppController extends ChangeNotifier {
     }
     if (sharedText != null && sharedText.isNotEmpty) {
       final error = await sendTextTo(defaultPeerId, sharedText);
-      if (error == null) _composerText = '';
+      if (error == null && _composerText == sharedText) _composerText = '';
     }
-    final drafts = List<DraftFile>.from(_draftFiles);
+    final drafts = _draftFiles
+        .where((d) => sharedPaths.contains(d.path))
+        .toList();
     for (final draft in drafts) {
       await sendFileTo(defaultPeerId, draft);
     }
@@ -736,33 +800,52 @@ class AppController extends ChangeNotifier {
   TransferKind _kindFromName(String name, {String? mimeType}) {
     final extension = p.extension(name).toLowerCase();
     if (mimeType?.startsWith('image/') == true ||
-        const {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.heic', '.bmp'}
-            .contains(extension)) {
+        const {
+          '.jpg',
+          '.jpeg',
+          '.png',
+          '.gif',
+          '.webp',
+          '.heic',
+          '.bmp',
+        }.contains(extension)) {
       return TransferKind.image;
     }
     if (mimeType?.startsWith('video/') == true ||
-        const {'.mp4', '.mov', '.mkv', '.avi', '.webm', '.m4v'}
-            .contains(extension)) {
+        const {
+          '.mp4',
+          '.mov',
+          '.mkv',
+          '.avi',
+          '.webm',
+          '.m4v',
+        }.contains(extension)) {
       return TransferKind.video;
     }
     return TransferKind.file;
   }
 
-  Future<String?> sendTextTo(String peerId, String text) async {
+  Future<String?> sendTextTo(
+    String peerId,
+    String text, {
+    TransferRecord? pending,
+  }) async {
     if (text.trim().isEmpty) return '请先输入要发送的文字';
     final peer = onlinePeer(peerId);
     if (peer == null) return '目标设备不在线';
-    final id = crypto.randomHex(16);
+    final id = pending?.id ?? crypto.randomHex(16);
     final now = DateTime.now();
     store.upsertRecord(
       TransferRecord(
         id: id,
+        batchId: pending?.batchId,
+        sourceModified: pending?.sourceModified,
         direction: TransferDirection.sent,
         peerId: peer.id,
         peerName: peer.name,
         kind: TransferKind.text,
         status: TransferStatus.sending,
-        createdAt: now,
+        createdAt: pending?.createdAt ?? now,
         text: text,
       ),
       persist: false,
@@ -823,9 +906,7 @@ class AppController extends ChangeNotifier {
     return sendDraftFilesToTargets({peerId});
   }
 
-  Future<String?> sendDraftFilesToTargets(
-    Iterable<String> peerIds,
-  ) async {
+  Future<String?> sendDraftFilesToTargets(Iterable<String> peerIds) async {
     if (_draftFiles.isEmpty) return '请先选择文件';
     final targets = peerIds.toSet().toList();
     if (targets.isEmpty) return '请先选择至少一台在线设备';
@@ -834,11 +915,7 @@ class AppController extends ChangeNotifier {
     for (final draft in files) {
       var allTargetsSucceeded = true;
       for (final peerId in targets) {
-        final error = await sendFileTo(
-          peerId,
-          draft,
-          keepDraft: true,
-        );
+        final error = await sendFileTo(peerId, draft, keepDraft: true);
         if (error != null) {
           allTargetsSucceeded = false;
           firstError ??= error;
@@ -855,19 +932,22 @@ class AppController extends ChangeNotifier {
     String peerId,
     DraftFile draft, {
     bool keepDraft = false,
+    TransferRecord? pending,
   }) async {
     final peer = onlinePeer(peerId);
     if (peer == null) return '目标设备不在线';
-    final id = crypto.randomHex(16);
+    final id = pending?.id ?? crypto.randomHex(16);
     store.upsertRecord(
       TransferRecord(
         id: id,
+        batchId: pending?.batchId,
+        sourceModified: pending?.sourceModified,
         direction: TransferDirection.sent,
         peerId: peer.id,
         peerName: peer.name,
         kind: draft.kind,
         status: TransferStatus.sending,
-        createdAt: DateTime.now(),
+        createdAt: pending?.createdAt ?? DateTime.now(),
         fileName: draft.name,
         filePath: draft.path,
         size: draft.size,
@@ -877,15 +957,7 @@ class AppController extends ChangeNotifier {
     _jobs[id] = job;
     try {
       void onProgress(int transferred) {
-        final record = store.recordById(id);
-        if (record == null) return;
-        store.upsertRecord(
-          record.copyWith(
-            status: TransferStatus.sending,
-            transferred: transferred,
-          ),
-          persist: false,
-        );
+        store.updateProgress(id, transferred);
       }
 
       if (peer.address == 'relay') {
@@ -912,6 +984,7 @@ class AppController extends ChangeNotifier {
         } on TransferCancelled {
           rethrow;
         } on Object {
+          await job.checkpoint();
           final relayPeer = _relayPeerView(peer);
           if (relayPeer == null) rethrow;
           await _relay!.sendFile(
@@ -924,7 +997,8 @@ class AppController extends ChangeNotifier {
           );
         }
       }
-      final record = store.recordById(id)!;
+      final record = store.recordById(id);
+      if (record == null) return '记录已删除';
       store.upsertRecord(
         record.copyWith(
           status: TransferStatus.completed,
@@ -935,14 +1009,15 @@ class AppController extends ChangeNotifier {
       if (!keepDraft) _discardDraft(draft.id);
       return null;
     } on TransferCancelled {
-      final record = store.recordById(id)!;
+      final record = store.recordById(id);
+      if (record == null) return '记录已删除';
       store.upsertRecord(
         record.copyWith(status: TransferStatus.cancelled, error: '已取消'),
       );
-      if (!keepDraft) _discardDraft(draft.id);
-      return null;
+      return '已取消发送';
     } catch (error) {
-      final record = store.recordById(id)!;
+      final record = store.recordById(id);
+      if (record == null) return '记录已删除';
       store.upsertRecord(
         record.copyWith(
           status: TransferStatus.failed,
@@ -967,27 +1042,29 @@ class AppController extends ChangeNotifier {
   void pauseTransfer(String id) {
     final job = _jobs[id];
     final record = store.recordById(id);
-    if (job == null || record == null) return;
+    if (job == null || job.cancelled || record == null) return;
     job.pause();
-    store.upsertRecord(
-      record.copyWith(status: TransferStatus.paused),
-      persist: false,
-    );
+    store.upsertRecord(record.copyWith(status: TransferStatus.paused));
   }
 
   void resumeTransfer(String id) {
     final job = _jobs[id];
     final record = store.recordById(id);
-    if (job == null || record == null) return;
+    if (job == null || job.cancelled || record == null) return;
     job.resume();
-    store.upsertRecord(
-      record.copyWith(status: TransferStatus.sending),
-      persist: false,
-    );
+    store.upsertRecord(record.copyWith(status: TransferStatus.sending));
   }
 
   void cancelTransfer(String id) {
-    _jobs[id]?.cancel();
+    final job = _jobs[id];
+    if (job == null) return;
+    job.cancel();
+    final record = store.recordById(id);
+    if (record != null && record.isActive) {
+      store.upsertRecord(
+        record.copyWith(status: TransferStatus.cancelled, error: '已取消'),
+      );
+    }
   }
 
   bool hasJob(String id) => _jobs.containsKey(id);
@@ -1016,7 +1093,10 @@ class AppController extends ChangeNotifier {
     if (!await source.exists()) return '原文件已不存在';
     try {
       final directory = await _ensurePoolDirectory();
-      final target = _uniqueFile(directory, record.fileName ?? p.basename(sourcePath));
+      final target = _uniqueFile(
+        directory,
+        record.fileName ?? p.basename(sourcePath),
+      );
       await source.copy(target.path);
       store.upsertRecord(
         record.copyWith(
@@ -1119,29 +1199,38 @@ class AppController extends ChangeNotifier {
     if (days == 0) return;
     final cutoff = DateTime.now().subtract(Duration(days: days));
     var changed = false;
-    for (final record in List<TransferRecord>.from(store.history)) {
-      if (!record.inPool || record.poolPinned) continue;
-      final addedAt = record.poolAddedAt ?? record.completedAt ?? record.createdAt;
+    final remove = <String>{};
+    for (final record in store.history) {
+      if (record.isActive || record.poolPinned) continue;
+      final addedAt =
+          record.poolAddedAt ?? record.completedAt ?? record.createdAt;
       if (addedAt.isAfter(cutoff)) continue;
       final path = record.filePath;
-      if (path != null && _isManagedPath(path)) {
+      if (record.inPool && path != null && _isManagedPath(path)) {
         try {
           final file = File(path);
           if (await file.exists()) await file.delete();
-        } catch (_) {}
+        } on FileSystemException {
+          continue;
+        }
       }
-      store.upsertRecord(
-        record.copyWith(
-          inPool: false,
-          clearPoolAddedAt: true,
-          clearFilePath: true,
-          poolPinned: false,
-        ),
-        persist: false,
-      );
-      changed = true;
+      if (!record.createdAt.isBefore(store.inboxStarted)) {
+        remove.add(record.id);
+      } else if (record.inPool) {
+        changed = true;
+        store.upsertRecord(
+          record.copyWith(
+            inPool: false,
+            clearPoolAddedAt: true,
+            clearFilePath: true,
+          ),
+          persist: false,
+        );
+      }
     }
-    if (changed) {
+    if (remove.isNotEmpty) {
+      await store.removeRecords(remove);
+    } else if (changed) {
       await store.persistHistory();
     }
     if (notify && changed && !_disposed) notifyListeners();
@@ -1150,7 +1239,8 @@ class AppController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    store.removeListener(_relayStoreChange);
+    _guard?.dispose();
+    store.removeListener(_storeChanged);
     _pruneTimer?.cancel();
     _pairingTimer?.cancel();
     _poolTimer?.cancel();

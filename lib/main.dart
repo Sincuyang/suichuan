@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
@@ -21,10 +22,7 @@ void main() {
 Future<void> _bootstrap(AppController controller) async {
   await controller.initialize();
   await ShareBridge.initialize(
-    (text, files) => controller.acceptSharedPayload(
-      text: text,
-      files: files,
-    ),
+    (text, files) => controller.acceptSharedPayload(text: text, files: files),
   );
 }
 
@@ -35,18 +33,20 @@ class SuichuanApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: controller,
-      builder: (context, _) {
-        return MaterialApp(
-          title: '随传',
-          debugShowCheckedModeBanner: false,
-          theme: _theme(),
-          home: controller.initialized
-              ? AppShell(controller: controller)
-              : _LaunchScreen(error: controller.initializationError),
-        );
-      },
+    return MaterialApp(
+      title: '随传',
+      debugShowCheckedModeBanner: false,
+      theme: _theme(),
+      scrollBehavior: const MaterialScrollBehavior().copyWith(
+        physics: const BouncingScrollPhysics(),
+        overscroll: false,
+      ),
+      home: ListenableBuilder(
+        listenable: controller,
+        builder: (context, _) => controller.store.loaded
+            ? AppShell(controller: controller)
+            : _LaunchScreen(error: controller.initializationError),
+      ),
     );
   }
 }
@@ -59,14 +59,35 @@ ThemeData _theme() {
     secondary: const Color(0xFFE39A35),
     surface: paper,
   );
+  // Local typefaces keep the first frame independent of network and font downloads.
+  final family = Platform.isWindows ? 'Segoe UI Variable Text' : 'sans-serif';
+  final fallbacks = Platform.isWindows
+      ? const ['Segoe UI', 'Noto Sans SC', 'Microsoft YaHei UI']
+      : const [
+          'PingFang SC',
+          'vivo Sans',
+          'MiSans',
+          'Noto Sans CJK SC',
+          'Noto Sans SC',
+          'Roboto',
+        ];
+  final buttonLabel = TextStyle(
+    fontFamily: family,
+    fontFamilyFallback: fallbacks,
+    fontSize: 14,
+    height: 1.35,
+    fontWeight: FontWeight.w600,
+  );
   return ThemeData(
     useMaterial3: true,
+    fontFamily: family,
+    fontFamilyFallback: fallbacks,
     colorScheme: colors,
     scaffoldBackgroundColor: cream,
     splashFactory: InkSparkle.splashFactory,
     textTheme: const TextTheme(
-      bodyMedium: TextStyle(color: ink, height: 1.45),
-      bodySmall: TextStyle(color: muted, height: 1.4),
+      bodyMedium: TextStyle(color: ink, height: 1.42, letterSpacing: 0.1),
+      bodySmall: TextStyle(color: muted, height: 1.38, letterSpacing: 0.15),
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
@@ -95,7 +116,7 @@ ThemeData _theme() {
         backgroundColor: teal,
         foregroundColor: Colors.white,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-        textStyle: const TextStyle(fontWeight: FontWeight.w800),
+        textStyle: buttonLabel,
         padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
       ),
     ),
@@ -104,14 +125,14 @@ ThemeData _theme() {
         foregroundColor: ink,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
         side: BorderSide(color: ink.withValues(alpha: 0.14)),
-        textStyle: const TextStyle(fontWeight: FontWeight.w700),
+        textStyle: buttonLabel,
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
       ),
     ),
     textButtonTheme: TextButtonThemeData(
       style: TextButton.styleFrom(
         foregroundColor: teal,
-        textStyle: const TextStyle(fontWeight: FontWeight.w700),
+        textStyle: buttonLabel,
       ),
     ),
     dialogTheme: DialogThemeData(
@@ -168,7 +189,7 @@ class _LaunchScreen extends StatelessWidget {
               style: TextStyle(
                 color: ink,
                 fontSize: 28,
-                fontWeight: FontWeight.w900,
+                fontWeight: FontWeight.w700,
                 letterSpacing: -1,
               ),
             ),

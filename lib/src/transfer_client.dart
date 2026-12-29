@@ -89,9 +89,7 @@ class TransferClient {
     if (sessionId == null || publicKey == null) {
       throw const ProtocolException('对方当前没有开启配对窗口');
     }
-    final remotePublicKey = crypto.publicKeyFromBytes(
-      base64.decode(publicKey),
-    );
+    final remotePublicKey = crypto.publicKeyFromBytes(base64.decode(publicKey));
     final localKeyPair = await crypto.newEphemeralKeyPair();
     final localPublicKey = await crypto.publicKeyOf(localKeyPair);
     final pairingKey = await crypto.derivePairingKey(
@@ -128,9 +126,7 @@ class TransferClient {
     }
     try {
       final response = jsonDecode(result.text) as Map<String, dynamic>;
-      final envelope = Map<String, dynamic>.from(
-        response['envelope'] as Map,
-      );
+      final envelope = Map<String, dynamic>.from(response['envelope'] as Map);
       final payload = await crypto.decryptJson(
         envelope: envelope,
         secretKey: pairingKey,
@@ -224,6 +220,7 @@ class TransferClient {
     final initEnvelope = await crypto.encryptJson(
       value: {
         'kind': 'file',
+        'maxChunkSize': lanChunkSize,
         'transferId': transferId,
         'fileName': fileName,
         'size': size,
@@ -268,25 +265,37 @@ class TransferClient {
     }
     final uploadId = initAck['uploadId'] as String;
     final chunkSize = initAck['chunkSize'] as int;
+    if (chunkSize != fileChunkSize && chunkSize != lanChunkSize) {
+      throw const ProtocolException('接收端分块大小不受支持');
+    }
 
     try {
       await job.checkpoint();
-      var transmitted = await _queryReceived(
-        peer: peer,
-        sessionKey: sessionKey,
-        address: address,
-        port: port,
-        uploadId: uploadId,
-      );
+      var transmitted =
+          (initAck['writtenBytes'] as int?) ??
+          await _queryReceived(
+            peer: peer,
+            sessionKey: sessionKey,
+            address: address,
+            port: port,
+            uploadId: uploadId,
+          );
+      if (transmitted < 0 ||
+          transmitted > size ||
+          (transmitted != size && transmitted % chunkSize != 0)) {
+        throw const ProtocolException('接收端续传位置无效');
+      }
       onProgress(transmitted);
+      var position = 0;
       final input = await source.open();
       try {
         while (transmitted < size) {
           await job.checkpoint();
           final index = transmitted ~/ chunkSize;
           final length = min(chunkSize, size - transmitted);
-          await input.setPosition(transmitted);
+          if (position != transmitted) await input.setPosition(transmitted);
           final clear = await input.read(length);
+          position = transmitted + clear.length;
           if (clear.length != length) {
             throw const ProtocolException('发送期间源文件发生变化');
           }
@@ -331,6 +340,7 @@ class TransferClient {
                 break;
               }
               if (result.statusCode == HttpStatus.conflict) {
+                final before = transmitted;
                 try {
                   transmitted = await _queryReceived(
                     peer: peer,
@@ -342,6 +352,9 @@ class TransferClient {
                 } on SocketException {
                   throw const _RetryableTransferError();
                 } on TimeoutException {
+                  throw const _RetryableTransferError();
+                }
+                if (transmitted == before) {
                   throw const _RetryableTransferError();
                 }
                 onProgress(transmitted);
@@ -380,6 +393,7 @@ class TransferClient {
       } finally {
         await input.close();
       }
+      await job.checkpoint();
       await _completeFile(
         peer: peer,
         sessionKey: sessionKey,
@@ -448,11 +462,7 @@ class TransferClient {
     );
     final result = await _requestJson(
       method: 'POST',
-      uri: _uri(
-        address,
-        port,
-        '/api/v1/transfers/file/$uploadId/status',
-      ),
+      uri: _uri(address, port, '/api/v1/transfers/file/$uploadId/status'),
       headers: {'x-device-id': localDeviceId},
       body: envelope,
     );
@@ -496,11 +506,7 @@ class TransferClient {
       try {
         final result = await _requestJson(
           method: 'POST',
-          uri: _uri(
-            address,
-            port,
-            '/api/v1/transfers/file/$uploadId/complete',
-          ),
+          uri: _uri(address, port, '/api/v1/transfers/file/$uploadId/complete'),
           headers: {'x-device-id': localDeviceId},
           body: envelope,
           timeout: const Duration(seconds: 30),
@@ -547,11 +553,7 @@ class TransferClient {
       );
       await _requestJson(
         method: 'POST',
-        uri: _uri(
-          address,
-          port,
-          '/api/v1/transfers/file/$uploadId/cancel',
-        ),
+        uri: _uri(address, port, '/api/v1/transfers/file/$uploadId/cancel'),
         headers: {'x-device-id': localDeviceId},
         body: envelope,
         timeout: const Duration(seconds: 4),
@@ -602,7 +604,13 @@ class TransferClient {
         request.contentLength = body.length;
         request.add(body);
       }
-      final response = await request.close().timeout(timeout);
+      final response = await request.close().timeout(
+        timeout,
+        onTimeout: () {
+          request.abort();
+          throw TimeoutException('设备响应超时', timeout);
+        },
+      );
       final builder = BytesBuilder(copy: false);
       await for (final chunk in response.timeout(timeout)) {
         builder.add(chunk);

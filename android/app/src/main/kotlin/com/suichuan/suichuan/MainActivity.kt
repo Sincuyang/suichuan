@@ -1,7 +1,9 @@
 package com.suichuan.suichuan
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import io.flutter.embedding.android.FlutterActivity
@@ -23,6 +25,26 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        registerFileCipher(flutterEngine.dartExecutor.binaryMessenger)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "suichuan/transfer").setMethodCallHandler { call, result ->
+            when (call.method) {
+                "protect" -> TransferService.update(
+                    applicationContext,
+                    call.argument<Int>("files") ?: 0,
+                    call.argument<Int>("percent") ?: 0,
+                    call.argument<Number>("listenMs")?.toLong() ?: 0L,
+                ) { ok -> result.success(ok) }
+                "notifications" -> {
+                    if (Build.VERSION.SDK_INT >= 33 &&
+                        checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                        requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1742)
+                    }
+                    result.success(null)
+                }
+                "minimize" -> result.success(moveTaskToBack(true))
+                else -> result.notImplemented()
+            }
+        }
         val methodChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "suichuan/share",
@@ -73,6 +95,11 @@ class MainActivity : FlutterActivity() {
             }
         }
         captureIntent(intent, isInitial = true)
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        TransferService.endSession()
+        super.cleanUpFlutterEngine(flutterEngine)
     }
 
     override fun onNewIntent(intent: Intent) {

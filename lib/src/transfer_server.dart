@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 
 import 'crypto_service.dart';
 import 'models.dart';
@@ -12,7 +13,8 @@ import 'persistent_store.dart';
 
 const int fileChunkSize = 256 * 1024;
 const int _maxEnvelopeBytes = 512 * 1024;
-const int _maxChunkBytes = fileChunkSize + 64;
+// Relay and v1 clients keep the original block size.
+const int lanChunkSize = 1024 * 1024;
 
 String fileChunkAad(String uploadId, int index) {
   return 'suichuan-chunk-v1|$uploadId|$index';
@@ -28,6 +30,85 @@ class ProtocolException implements Exception {
   String toString() => message;
 }
 
+/// Reserve at commit time because simultaneous transfers can have the same name.
+Future<File> commitIncomingFile(File partial, File destination) async {
+  final name = destination.uri.pathSegments.last;
+  final dot = name.lastIndexOf('.');
+  final stem = dot > 0 ? name.substring(0, dot) : name;
+  final ext = dot > 0 ? name.substring(dot) : '';
+  for (var i = 0; ; i++) {
+    final file = i == 0
+        ? destination
+        : File(
+            '${destination.parent.path}${Platform.pathSeparator}$stem ($i)$ext',
+          );
+    try {
+      await file.create(exclusive: true);
+    } on PathExistsException {
+      continue;
+    }
+    try {
+      return await partial.rename(file.path);
+    } catch (_) {
+      if (await file.exists() && await file.length() == 0) await file.delete();
+      rethrow;
+    }
+  }
+}
+
+/// Confirm delivery only after both the file and its inbox entry are saved.
+Future<DateTime> finishIncomingFile({
+  required PersistentStore store,
+  required String transferId,
+  required String uploadId,
+  required RandomAccessFile handle,
+  required String tempPath,
+  required String finalPath,
+}) async {
+  final record = store.recordById(transferId);
+  late final File saved;
+  try {
+    await handle.flush();
+    await handle.close();
+    if (record == null || record.partialId != uploadId || !record.isActive) {
+      throw const ProtocolException('接收任务已结束');
+    }
+    saved = await commitIncomingFile(File(tempPath), File(finalPath));
+  } catch (_) {
+    try {
+      await handle.close();
+    } catch (_) {}
+    try {
+      await File(tempPath).delete();
+    } catch (_) {}
+    final current = store.recordById(transferId);
+    if (current != null && current.partialId == uploadId && current.isActive) {
+      store.upsertRecord(
+        current.copyWith(
+          status: TransferStatus.failed,
+          error: '文件保存失败，请检查存储空间后重试',
+        ),
+      );
+    }
+    rethrow;
+  }
+  final completedAt = DateTime.now();
+  store.upsertRecord(
+    record.copyWith(
+      status: TransferStatus.completed,
+      transferred: record.size,
+      filePath: saved.path,
+      clearError: true,
+      completedAt: completedAt,
+      inPool: true,
+      poolAddedAt: completedAt,
+    ),
+    persist: false,
+  );
+  await store.persistHistory();
+  return completedAt;
+}
+
 class _PendingUpload {
   _PendingUpload({
     required this.uploadId,
@@ -37,6 +118,7 @@ class _PendingUpload {
     required this.fileKey,
     required this.noncePrefix,
     required this.totalSize,
+    required this.chunkSize,
     required this.tempPath,
     required this.finalPath,
     required this.fileName,
@@ -52,6 +134,8 @@ class _PendingUpload {
   final SecretKey fileKey;
   final Uint8List noncePrefix;
   final int totalSize;
+  final int chunkSize;
+  bool writing = false;
   final String tempPath;
   final String finalPath;
   final String fileName;
@@ -135,8 +219,7 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
         return;
       }
 
-      if (request.method == 'GET' &&
-          request.uri.path == '/api/v1/ping') {
+      if (request.method == 'GET' && request.uri.path == '/api/v1/ping') {
         _writeJson(response, HttpStatus.ok, {
           'app': 'suichuan',
           'version': 1,
@@ -145,8 +228,7 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
         return;
       }
 
-      if (request.method == 'GET' &&
-          request.uri.path == '/api/v1/info') {
+      if (request.method == 'GET' && request.uri.path == '/api/v1/info') {
         final session = pairing.validSession();
         _writeJson(response, HttpStatus.ok, {
           'app': 'suichuan',
@@ -164,8 +246,7 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
         return;
       }
 
-      if (request.method == 'POST' &&
-          request.uri.path == '/api/v1/pair') {
+      if (request.method == 'POST' && request.uri.path == '/api/v1/pair') {
         await _handlePair(request);
         return;
       }
@@ -202,11 +283,7 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
     } on FormatException {
       _safeWriteError(response, HttpStatus.badRequest, '消息格式不正确');
     } catch (_) {
-      _safeWriteError(
-        response,
-        HttpStatus.internalServerError,
-        '处理传输时发生错误',
-      );
+      _safeWriteError(response, HttpStatus.internalServerError, '处理传输时发生错误');
     } finally {
       try {
         await response.close();
@@ -220,10 +297,7 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
     final sessionId = _requiredString(wrapper, 'sessionId');
     final session = pairing.validSession();
     if (session == null || session.id != sessionId) {
-      throw const ProtocolException(
-        '配对窗口已关闭或配对码已过期',
-        statusCode: 410,
-      );
+      throw const ProtocolException('配对窗口已关闭或配对码已过期', statusCode: 410);
     }
 
     final remotePublicKey = crypto.publicKeyFromBytes(
@@ -247,10 +321,7 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
     } catch (_) {
       final failed = session.withFailedAttempt();
       pairing.current = failed.failedAttempts >= 3 ? null : failed;
-      throw const ProtocolException(
-        '配对码不正确，请查看接收端当前显示的配对码',
-        statusCode: 401,
-      );
+      throw const ProtocolException('配对码不正确，请查看接收端当前显示的配对码', statusCode: 401);
     }
 
     _validateTimestamp(payload);
@@ -259,8 +330,7 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
     if (senderId == store.identity.id || senderName.isEmpty) {
       throw const ProtocolException('无效的发送设备');
     }
-    final remoteAddress =
-        request.connectionInfo?.remoteAddress.address ?? '';
+    final remoteAddress = request.connectionInfo?.remoteAddress.address ?? '';
     final token = base64.encode(crypto.randomBytes(32));
     final peer = TrustedPeer(
       id: senderId,
@@ -361,10 +431,15 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
       throw const ProtocolException('文件大小无效');
     }
 
+    final chunkSize =
+        size >= lanChunkSize && payload['maxChunkSize'] == lanChunkSize
+        ? lanChunkSize
+        : fileChunkSize;
     Map<String, dynamic> makeAck(String uploadId, bool alreadyCompleted) => {
       'ok': true,
       'uploadId': uploadId,
-      'chunkSize': fileChunkSize,
+      'chunkSize': _uploads[uploadId]?.chunkSize ?? chunkSize,
+      'writtenBytes': _uploads[uploadId]?.writtenBytes ?? 0,
       'alreadyCompleted': alreadyCompleted,
     };
 
@@ -378,8 +453,30 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
       _writeJson(request.response, HttpStatus.ok, ack);
       return;
     }
+    final fileKeyBytes = base64.decode(_requiredString(payload, 'fileKey'));
+    final noncePrefix = Uint8List.fromList(
+      base64.decode(_requiredString(payload, 'noncePrefix')),
+    );
+    if (fileKeyBytes.length != 32 || noncePrefix.length != 12) {
+      throw const ProtocolException('文件加密参数无效');
+    }
+
     for (final pending in _uploads.values) {
       if (pending.senderId == peer.id && pending.transferId == transferId) {
+        // A manual retry can reuse the logical transfer ID with a new key.
+        // Never append bytes from that new session to the previous partial file.
+        if (!listEquals(pending.noncePrefix, noncePrefix) ||
+            pending.totalSize != size ||
+            pending.chunkSize != chunkSize ||
+            !listEquals(await pending.fileKey.extractBytes(), fileKeyBytes)) {
+          if (pending.writing || _uploads[pending.uploadId] != pending) {
+            throw const ProtocolException('接收任务仍在处理，请稍后重试', statusCode: 409);
+          }
+          _uploads.remove(pending.uploadId);
+          await pending.file.close();
+          await _deleteIfExists(pending.tempPath);
+          break;
+        }
         final ack = await crypto.encryptJson(
           value: makeAck(pending.uploadId, false),
           secretKey: sessionKey,
@@ -392,23 +489,10 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
 
     final rawFileName = _requiredString(payload, 'fileName');
     final fileName = _safeFileName(rawFileName);
-    final mimeType =
-        (payload['mimeType'] as String?)?.trim().isNotEmpty == true
+    final mimeType = (payload['mimeType'] as String?)?.trim().isNotEmpty == true
         ? (payload['mimeType'] as String).trim()
         : 'application/octet-stream';
-    final kind = _fileKind(
-      payload['fileKind'] as String?,
-      fileName,
-      mimeType,
-    );
-    final fileKeyBytes = base64.decode(_requiredString(payload, 'fileKey'));
-    final noncePrefix = Uint8List.fromList(
-      base64.decode(_requiredString(payload, 'noncePrefix')),
-    );
-    if (fileKeyBytes.length != 32 || noncePrefix.length != 12) {
-      throw const ProtocolException('文件加密参数无效');
-    }
-
+    final kind = _fileKind(payload['fileKind'] as String?, fileName, mimeType);
     final directory = await receiveDirectory();
     await directory.create(recursive: true);
     final finalFile = _uniqueDestination(directory, fileName);
@@ -423,6 +507,7 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
       fileKey: SecretKey(fileKeyBytes),
       noncePrefix: noncePrefix,
       totalSize: size,
+      chunkSize: chunkSize,
       tempPath: tempPath,
       finalPath: finalFile.path,
       fileName: fileName,
@@ -445,11 +530,13 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
         createdAt: now,
         fileName: fileName,
         filePath: finalFile.path,
+        partialId: uploadId,
         mimeType: mimeType,
         size: size,
       ),
       persist: false,
     );
+    await store.persistHistory();
     final ack = await crypto.encryptJson(
       value: makeAck(uploadId, false),
       secretKey: sessionKey,
@@ -488,8 +575,6 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
     if (pending == null || pending.senderId != peer.id) {
       throw const ProtocolException('上传任务不存在或已结束', statusCode: 404);
     }
-    final sessionKey = await _sessionKeyFor(peer);
-
     if (operation == 'chunk') {
       final indexText = request.uri.queryParameters['index'];
       final index = int.tryParse(indexText ?? '');
@@ -497,6 +582,7 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
         throw const ProtocolException('分块序号无效');
       }
       if (index < pending.receivedChunks) {
+        request.response.contentLength = 0;
         request.response.statusCode = HttpStatus.ok;
         return;
       }
@@ -506,40 +592,47 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
           statusCode: HttpStatus.conflict,
         );
       }
-      final body = await _readBody(request, limit: _maxChunkBytes);
-      if (body.length < 16) {
-        throw const ProtocolException('分块密文不完整');
+      if (pending.writing) {
+        throw const ProtocolException('分块仍在写入', statusCode: 409);
       }
-      final clear = await crypto.decryptBytes(
-        cipherText: body.sublist(16),
-        nonce: crypto.chunkNonce(pending.noncePrefix, index),
-        macBytes: body.sublist(0, 16),
-        secretKey: pending.fileKey,
-        aad: fileChunkAad(uploadId, index),
-      );
-      if (clear.isEmpty ||
-          clear.length > fileChunkSize ||
-          pending.writtenBytes + clear.length > pending.totalSize) {
-        throw const ProtocolException('分块大小与文件声明不一致');
-      }
-      await pending.file.setPosition(pending.writtenBytes);
-      await pending.file.writeFrom(clear);
-      pending.writtenBytes += clear.length;
-      pending.receivedChunks++;
-      final record = store.recordById(pending.transferId);
-      if (record != null) {
-        store.upsertRecord(
-          record.copyWith(
-            status: TransferStatus.receiving,
-            transferred: pending.writtenBytes,
-          ),
-          persist: false,
+      pending.writing = true;
+      try {
+        final body = await _readBody(request, limit: pending.chunkSize + 16);
+        if (body.length < 16) {
+          throw const ProtocolException('分块密文不完整');
+        }
+        final clear = await crypto.decryptBytes(
+          cipherText: Uint8List.sublistView(body, 16),
+          nonce: crypto.chunkNonce(pending.noncePrefix, index),
+          macBytes: Uint8List.sublistView(body, 0, 16),
+          secretKey: pending.fileKey,
+          aad: fileChunkAad(uploadId, index),
         );
+        if (clear.isEmpty ||
+            clear.length > pending.chunkSize ||
+            (clear.length < pending.chunkSize &&
+                pending.writtenBytes + clear.length != pending.totalSize) ||
+            pending.writtenBytes + clear.length > pending.totalSize) {
+          throw const ProtocolException('分块大小与文件声明不一致');
+        }
+        try {
+          await pending.file.writeFrom(clear);
+        } on FileSystemException {
+          // A short disk write must not shift the next retry.
+          await pending.file.setPosition(pending.writtenBytes);
+          rethrow;
+        }
+        pending.writtenBytes += clear.length;
+        pending.receivedChunks++;
+        store.updateProgress(pending.transferId, pending.writtenBytes);
+        request.response.statusCode = HttpStatus.ok;
+        return;
+      } finally {
+        pending.writing = false;
       }
-      request.response.statusCode = HttpStatus.ok;
-      return;
     }
 
+    final sessionKey = await _sessionKeyFor(peer);
     final body = await _readBody(request, limit: 64 * 1024);
     final control = await crypto.decryptJson(
       envelope: _decodeMap(body),
@@ -562,17 +655,22 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
       return;
     }
 
+    if (pending.writing || _uploads[uploadId] != pending) {
+      throw const ProtocolException(
+        '接收端正忙，请稍后重试',
+        statusCode: HttpStatus.conflict,
+      );
+    }
     if (operation == 'cancel') {
       _uploads.remove(uploadId);
       await pending.file.close();
       await _deleteIfExists(pending.tempPath);
       final record = store.recordById(pending.transferId);
-      if (record != null && !record.isTerminal) {
+      if (record != null &&
+          record.partialId == uploadId &&
+          !record.isTerminal) {
         store.upsertRecord(
-          record.copyWith(
-            status: TransferStatus.cancelled,
-            error: '发送方已取消',
-          ),
+          record.copyWith(status: TransferStatus.cancelled, error: '发送方已取消'),
         );
       }
       final ack = await crypto.encryptJson(
@@ -586,7 +684,7 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
 
     final expectedChunks = pending.totalSize == 0
         ? 0
-        : (pending.totalSize / fileChunkSize).ceil();
+        : (pending.totalSize / pending.chunkSize).ceil();
     if (pending.writtenBytes != pending.totalSize ||
         pending.receivedChunks != expectedChunks) {
       throw const ProtocolException(
@@ -594,29 +692,20 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
         statusCode: HttpStatus.conflict,
       );
     }
-    await pending.file.flush();
-    await pending.file.close();
-    _uploads.remove(uploadId);
+    pending.writing = true;
+    late final DateTime completedAt;
     try {
-      await File(pending.tempPath).rename(pending.finalPath);
-    } on Object {
-      await _deleteIfExists(pending.tempPath);
-      rethrow;
-    }
-    final record = store.recordById(pending.transferId);
-    final completedAt = DateTime.now();
-    if (record != null) {
-      store.upsertRecord(
-        record.copyWith(
-          status: TransferStatus.completed,
-          transferred: pending.totalSize,
-          filePath: pending.finalPath,
-          clearError: true,
-          completedAt: completedAt,
-          inPool: true,
-          poolAddedAt: completedAt,
-        ),
+      completedAt = await finishIncomingFile(
+        store: store,
+        transferId: pending.transferId,
+        uploadId: uploadId,
+        handle: pending.file,
+        tempPath: pending.tempPath,
+        finalPath: pending.finalPath,
       );
+    } finally {
+      _uploads.remove(uploadId);
+      pending.writing = false;
     }
     _completedUploads[uploadId] = _CompletedUpload(
       senderId: pending.senderId,
@@ -660,13 +749,10 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
     );
   }
 
-  Future<Uint8List> _readBody(
-    HttpRequest request, {
-    required int limit,
-  }) async {
+  Future<Uint8List> _readBody(HttpRequest request, {required int limit}) async {
     final builder = BytesBuilder(copy: false);
     var total = 0;
-    await for (final chunk in request) {
+    await for (final chunk in request.timeout(const Duration(seconds: 45))) {
       total += chunk.length;
       if (total > limit) {
         throw const ProtocolException('请求内容过大', statusCode: 413);
@@ -684,10 +770,7 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
     return decoded;
   }
 
-  Map<String, dynamic> _requiredMap(
-    Map<String, dynamic> source,
-    String key,
-  ) {
+  Map<String, dynamic> _requiredMap(Map<String, dynamic> source, String key) {
     final value = source[key];
     if (value is! Map) throw FormatException('缺少 $key');
     return Map<String, dynamic>.from(value);
@@ -711,12 +794,10 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
   }
 
   TransferKind _fileKind(String? declared, String name, String mimeType) {
-    if (declared == TransferKind.image.name ||
-        mimeType.startsWith('image/')) {
+    if (declared == TransferKind.image.name || mimeType.startsWith('image/')) {
       return TransferKind.image;
     }
-    if (declared == TransferKind.video.name ||
-        mimeType.startsWith('video/')) {
+    if (declared == TransferKind.video.name || mimeType.startsWith('video/')) {
       return TransferKind.video;
     }
     return TransferKind.file;
@@ -761,9 +842,7 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
     final extension = dot > 0 ? fileName.substring(dot) : '';
     var counter = 1;
     while (candidate.existsSync()) {
-      candidate = File(
-        '${directory.path}$separator$stem ($counter)$extension',
-      );
+      candidate = File('${directory.path}$separator$stem ($counter)$extension');
       counter++;
     }
     return candidate;

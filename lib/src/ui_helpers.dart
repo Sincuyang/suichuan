@@ -2,13 +2,13 @@ import 'package:material_ui/material_ui.dart';
 
 import 'models.dart';
 
-const Color ink = Color(0xFF173B38);
-const Color teal = Color(0xFF087F77);
-const Color mint = Color(0xFFDDF1ED);
-const Color cream = Color(0xFFF5F2EA);
-const Color paper = Color(0xFFFFFEFA);
+const Color ink = Color(0xFF1C1C1E);
+const Color teal = Color(0xFF0066D9);
+const Color mint = Color(0xFFE8F2FF);
+const Color cream = Color(0xFFF3F4F8);
+const Color paper = Color(0xFFFFFFFF);
 const Color amber = Color(0xFFE9A23B);
-const Color muted = Color(0xFF647875);
+const Color muted = Color(0xFF646872);
 
 String formatBytes(int value) {
   if (value < 1024) return '$value B';
@@ -66,6 +66,7 @@ String kindLabel(TransferKind kind) {
 
 String statusLabel(TransferStatus status) {
   return switch (status) {
+    TransferStatus.queued => '等待连接',
     TransferStatus.preparing => '准备中',
     TransferStatus.sending => '正在发送',
     TransferStatus.paused => '已暂停',

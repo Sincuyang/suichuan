@@ -128,18 +128,10 @@ function switchMode(mode) {
   else history.replaceState(null, "", location.pathname);
 }
 
-async function checkStatus() {
+function showNetworkState() {
   const pill = $("#network-status");
-  try {
-    const status = await api("/v1/status");
-    pill.className = "status-pill online";
-    pill.querySelector("span").textContent = navigator.onLine ? "云端服务正常" : "设备离线";
-    return status;
-  } catch {
-    pill.className = "status-pill offline";
-    pill.querySelector("span").textContent = "云端服务不可达";
-    return null;
-  }
+  pill.className = navigator.onLine ? "status-pill online" : "status-pill offline";
+  pill.querySelector("span").textContent = navigator.onLine ? "设备联网" : "设备离线";
 }
 
 function setSelectionMessage(message, ok = false) {
@@ -298,9 +290,8 @@ async function startUpload() {
   $("#send-progress-actions").hidden = false;
   $("#pause-upload").textContent = "暂停上传";
   $("#send-stage").textContent = "准备中";
-  updateProgress("send", 0, "正在验证发送权限", "检查 Cloudflare Worker 与独立中转空间");
+  updateProgress("send", 0, "正在准备文件", "本地处理");
   try {
-    await api("/v1/admin/verify", { headers: authHeaders() });
     $("#send-stage").textContent = "本地处理";
     const hashes = [];
     const files = state.files.slice();
@@ -751,8 +742,8 @@ function bindEvents() {
     if (state.receive?.manifest) runDownload(state.receive.manifest.files.slice(), true);
   });
   $("#cancel-download").addEventListener("click", cancelDownload);
-  window.addEventListener("online", checkStatus);
-  window.addEventListener("offline", checkStatus);
+  window.addEventListener("online", showNetworkState);
+  window.addEventListener("offline", showNetworkState);
   window.addEventListener("beforeunload", () => {
     if (state.receive?.downloading) state.receive.controller?.abort();
   });
@@ -770,12 +761,13 @@ async function restore() {
   const queryCode = new URLSearchParams(location.search).get("code");
   const savedCode = sessionStorage.getItem("suichuan_receive_code");
   const code = normalizeCode(queryCode || savedCode || "");
-  if (location.hash === "#receive" || queryCode || savedCode) {
+  if (location.hash === "#receive" || queryCode) {
     switchMode("receive");
-    if (code.length === 12) await validateTransferCode(code, { restore: true });
+    $("#receive-code").value = code;
+    if (queryCode && code.length === 12) await validateTransferCode(code, { restore: true });
   }
 }
 
 bindEvents();
-checkStatus();
+showNetworkState();
 restore().catch(() => {});

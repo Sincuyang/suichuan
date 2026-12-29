@@ -173,6 +173,7 @@ enum TransferDirection { sent, received }
 enum TransferKind { text, image, video, file }
 
 enum TransferStatus {
+  queued,
   preparing,
   sending,
   paused,
@@ -203,6 +204,9 @@ class TransferRecord {
     this.inPool = false,
     this.poolAddedAt,
     this.poolPinned = false,
+    this.partialId,
+    this.sourceModified,
+    this.batchId,
   });
 
   final String id;
@@ -223,6 +227,9 @@ class TransferRecord {
   final bool inPool;
   final DateTime? poolAddedAt;
   final bool poolPinned;
+  final String? partialId;
+  final int? sourceModified;
+  final String? batchId;
 
   bool get isTerminal =>
       status == TransferStatus.completed ||
@@ -276,6 +283,13 @@ class TransferRecord {
       inPool: inPool ?? this.inPool,
       poolAddedAt: clearPoolAddedAt ? null : poolAddedAt ?? this.poolAddedAt,
       poolPinned: poolPinned ?? this.poolPinned,
+      partialId:
+          status == TransferStatus.completed ||
+              status == TransferStatus.cancelled
+          ? null
+          : partialId,
+      sourceModified: sourceModified,
+      batchId: batchId,
     );
   }
 
@@ -298,6 +312,9 @@ class TransferRecord {
     'inPool': inPool,
     'poolAddedAt': poolAddedAt?.millisecondsSinceEpoch,
     'poolPinned': poolPinned,
+    if (partialId != null) 'partialId': partialId,
+    'sourceModified': sourceModified,
+    'batchId': batchId,
   };
 
   factory TransferRecord.fromJson(Map<String, dynamic> json) {
@@ -308,15 +325,11 @@ class TransferRecord {
       ),
       peerId: json['peerId'] as String? ?? '',
       peerName: json['peerName'] as String? ?? '未知设备',
-      kind: TransferKind.values.firstWhere(
-        (item) => item.name == json['kind'],
-      ),
+      kind: TransferKind.values.firstWhere((item) => item.name == json['kind']),
       status: TransferStatus.values.firstWhere(
         (item) => item.name == json['status'],
       ),
-      createdAt: DateTime.fromMillisecondsSinceEpoch(
-        json['createdAt'] as int,
-      ),
+      createdAt: DateTime.fromMillisecondsSinceEpoch(json['createdAt'] as int),
       text: json['text'] as String?,
       fileName: json['fileName'] as String?,
       filePath: json['filePath'] as String?,
@@ -326,16 +339,15 @@ class TransferRecord {
       error: json['error'] as String?,
       completedAt: json['completedAt'] == null
           ? null
-          : DateTime.fromMillisecondsSinceEpoch(
-              json['completedAt'] as int,
-            ),
+          : DateTime.fromMillisecondsSinceEpoch(json['completedAt'] as int),
       inPool: json['inPool'] as bool? ?? false,
       poolAddedAt: json['poolAddedAt'] == null
           ? null
-          : DateTime.fromMillisecondsSinceEpoch(
-              json['poolAddedAt'] as int,
-            ),
+          : DateTime.fromMillisecondsSinceEpoch(json['poolAddedAt'] as int),
       poolPinned: json['poolPinned'] as bool? ?? false,
+      partialId: json['partialId'] as String?,
+      sourceModified: json['sourceModified'] as int?,
+      batchId: json['batchId'] as String?,
     );
   }
 }

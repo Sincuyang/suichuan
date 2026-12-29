@@ -109,26 +109,6 @@ class _TransferViewState extends State<TransferView> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          '局域网 · 端到端加密',
-          style: Theme.of(context).textTheme.labelLarge?.copyWith(
-            color: teal,
-            fontWeight: FontWeight.w800,
-            letterSpacing: 1.2,
-          ),
-        ),
-        const SizedBox(height: 8),
-        Text(
-          '把内容轻松送到\n另一台设备',
-          style: Theme.of(context).textTheme.headlineLarge?.copyWith(
-            color: ink,
-            fontWeight: FontWeight.w900,
-            letterSpacing: -1.7,
-            height: 1.08,
-            fontSize: MediaQuery.sizeOf(context).width < 600 ? 31 : 39,
-          ),
-        ),
-        const SizedBox(height: 12),
         Wrap(
           spacing: 10,
           runSpacing: 8,
@@ -769,7 +749,7 @@ class _TransferViewState extends State<TransferView> {
         ? null
         : controller.store.peerById(controller.store.defaultPeerId!);
     return SurfaceCard(
-      color: ink,
+      color: const Color(0xFF212B3A),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -831,7 +811,7 @@ class _TransferViewState extends State<TransferView> {
                   Expanded(
                     child: Text(
                       selectedTargets.isEmpty
-                          ? '先在左侧点选在线设备，可多选'
+                          ? '请选择在线设备，可多选'
                           : selectedTargets.length == 1
                               ? '发送到 ${selected!.name}'
                               : '依次发送到 ${selectedTargets.map((item) => item.name).join('、')}',
@@ -1126,7 +1106,7 @@ class _DeviceTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: selected ? mint.withValues(alpha: 0.72) : const Color(0xFFF7F6F1),
+      color: selected ? mint.withValues(alpha: 0.72) : cream,
       borderRadius: BorderRadius.circular(17),
       child: InkWell(
         onTap: onTap,
@@ -1264,7 +1244,7 @@ class _NoDevices extends StatelessWidget {
       width: double.infinity,
       padding: const EdgeInsets.symmetric(vertical: 30, horizontal: 18),
       decoration: BoxDecoration(
-        color: const Color(0xFFF7F6F1),
+        color: cream,
         borderRadius: BorderRadius.circular(18),
       ),
       child: const Column(
@@ -1362,7 +1342,7 @@ class _ActiveTransfer extends StatelessWidget {
       margin: const EdgeInsets.only(bottom: 11),
       padding: const EdgeInsets.all(13),
       decoration: BoxDecoration(
-        color: const Color(0xFFF7F6F1),
+        color: cream,
         borderRadius: BorderRadius.circular(16),
       ),
       child: Column(

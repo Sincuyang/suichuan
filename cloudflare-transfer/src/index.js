@@ -188,20 +188,14 @@ async function listChunks(env, code) {
 async function deleteTransferChunks(env, code) {
   const chunks = await listChunks(env, code);
   const results = await Promise.allSettled(
-    chunks.map((chunk) => env.FILES.delete(kvKey(code, chunk.file_id, Number(chunk.chunk_index))))
+    chunks.filter((chunk) => chunk.uploaded).map((chunk) => env.FILES.delete(kvKey(code, chunk.file_id, Number(chunk.chunk_index))))
   );
   return results.filter((item) => item.status === "fulfilled").length;
 }
 
-async function expireTransfer(env, code, status = "expired") {
-  await env.DB.prepare("UPDATE transfers SET status = ?, updated_at = ? WHERE code = ? AND status IN ('uploading', 'ready', 'downloading')")
-    .bind(status, Date.now(), code).run();
-  await deleteTransferChunks(env, code);
-}
-
-async function ensureAvailable(row, env, now = Date.now()) {
-  if (row.expires_at <= now) {
-    await expireTransfer(env, row.code, "expired");
+// Each KV chunk has a TTL. Expired lookups never mutate storage.
+function ensureAvailable(row) {
+  if (row.expires_at <= Date.now()) {
     throw new ApiError(410, "transfer_expired", "传输已过期并销毁");
   }
   if (row.status === "downloaded") throw new ApiError(410, "transfer_downloaded", "一次性传输已下载并销毁");
@@ -285,7 +279,7 @@ async function handleCreate(request, env) {
 async function handleUploadChunk(request, env, code, fileId, index) {
   requireAdmin(request, env);
   const row = await getTransfer(env, code);
-  await ensureAvailable(row, env);
+  ensureAvailable(row);
   if (row.status !== "uploading") throw new ApiError(409, "transfer_not_uploading", "该传输已结束上传，不能修改分片");
   if (!FILE_ID_PATTERN.test(fileId)) throw new ApiError(400, "invalid_file_id", "文件 ID 无效");
   const chunk = await env.DB.prepare("SELECT ciphertext_size, uploaded FROM transfer_chunks WHERE transfer_code = ? AND file_id = ? AND chunk_index = ?")
@@ -295,6 +289,8 @@ async function handleUploadChunk(request, env, code, fileId, index) {
   if (declaredLength && declaredLength !== Number(chunk.ciphertext_size)) {
     throw new ApiError(400, "chunk_size_mismatch", "分片大小与声明不一致");
   }
+  // An accepted part is immutable. A lost response must not trigger a second KV write.
+  if (chunk.uploaded) return json({ ok: true, code, fileId, index, size: Number(chunk.ciphertext_size) });
   const bytes = await request.arrayBuffer();
   if (bytes.byteLength !== Number(chunk.ciphertext_size)) {
     throw new ApiError(400, "chunk_size_mismatch", "分片大小与声明不一致");
@@ -305,19 +301,15 @@ async function handleUploadChunk(request, env, code, fileId, index) {
     metadata: { transfer: code, file: fileId, index },
   });
   const now = Date.now();
-  await env.DB.batch([
-    env.DB.prepare("UPDATE transfer_chunks SET uploaded = 1, uploaded_at = COALESCE(uploaded_at, ?) WHERE transfer_code = ? AND file_id = ? AND chunk_index = ?")
-      .bind(now, code, fileId, index),
-    env.DB.prepare("UPDATE transfers SET uploaded_chunks = (SELECT COUNT(*) FROM transfer_chunks WHERE transfer_code = ? AND uploaded = 1), updated_at = ? WHERE code = ?")
-      .bind(code, now, code),
-  ]);
+  await env.DB.prepare("UPDATE transfer_chunks SET uploaded = 1, uploaded_at = ? WHERE transfer_code = ? AND file_id = ? AND chunk_index = ? AND uploaded = 0")
+    .bind(now, code, fileId, index).run();
   return json({ ok: true, code, fileId, index, size: bytes.byteLength });
 }
 
 async function handleComplete(request, env, code) {
   requireAdmin(request, env);
   const row = await getTransfer(env, code);
-  await ensureAvailable(row, env);
+  ensureAvailable(row);
   if (row.status !== "uploading") throw new ApiError(409, "transfer_not_uploading", "该传输已确认完成");
   const counts = await env.DB.prepare("SELECT COUNT(*) AS total, SUM(uploaded) AS uploaded FROM transfer_chunks WHERE transfer_code = ?")
     .bind(code).first();
@@ -327,14 +319,14 @@ async function handleComplete(request, env, code) {
     throw new ApiError(409, "upload_incomplete", `尚有 ${total - uploaded} 个分片未上传`);
   }
   const now = Date.now();
-  await env.DB.prepare("UPDATE transfers SET status = 'ready', updated_at = ? WHERE code = ? AND status = 'uploading'").bind(now, code).run();
+  await env.DB.prepare("UPDATE transfers SET status = 'ready', uploaded_chunks = total_chunks, updated_at = ? WHERE code = ? AND status = 'uploading'").bind(now, code).run();
   return json({ ok: true, code, status: "ready", expiresAt: Number(row.expires_at) });
 }
 
 async function handleMetadata(request, env, code) {
   const row = await getTransfer(env, code);
   const admin = isAdmin(request, env);
-  await ensureAvailable(row, env);
+  ensureAvailable(row);
   if (row.status === "uploading" && !admin) {
     throw new ApiError(409, "upload_incomplete", "发送方仍在上传，请稍后再试");
   }
@@ -363,13 +355,13 @@ async function handleMetadata(request, env, code) {
       index: Number(file.file_index),
       chunks: byFile.get(file.file_id) || [],
     })),
-    ...(admin ? { uploadedChunks: Number(row.uploaded_chunks), totalChunks: Number(row.total_chunks) } : {}),
+    ...(admin ? { uploadedChunks: chunks.filter((chunk) => chunk.uploaded).length, totalChunks: Number(row.total_chunks) } : {}),
   });
 }
 
 async function handleDownloadChunk(request, env, ctx, code, fileId, index) {
   const row = await getTransfer(env, code);
-  await ensureAvailable(row, env);
+  ensureAvailable(row);
   if (row.status === "uploading") throw new ApiError(409, "upload_incomplete", "文件尚未上传完成");
   if (!FILE_ID_PATTERN.test(fileId)) throw new ApiError(400, "invalid_file_id", "文件 ID 无效");
   const chunk = await env.DB.prepare("SELECT ciphertext_size, uploaded FROM transfer_chunks WHERE transfer_code = ? AND file_id = ? AND chunk_index = ?")
@@ -378,9 +370,12 @@ async function handleDownloadChunk(request, env, ctx, code, fileId, index) {
   const value = await env.FILES.get(kvKey(code, fileId, index), { type: "arrayBuffer" });
   if (!value) throw new ApiError(410, "chunk_expired", "加密分片已过期或被清理");
   if (value.byteLength !== Number(chunk.ciphertext_size)) throw new ApiError(500, "chunk_corrupt", "云端分片大小异常");
-  const update = env.DB.prepare("UPDATE transfers SET download_requests = download_requests + 1, status = CASE WHEN one_time = 1 AND status = 'ready' THEN 'downloading' ELSE status END, updated_at = ? WHERE code = ?")
-    .bind(Date.now(), code).run();
-  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(update);
+  if (row.one_time && row.status === "ready") {
+    const update = env.DB.prepare("UPDATE transfers SET status = 'downloading', updated_at = ? WHERE code = ? AND status = 'ready'")
+      .bind(Date.now(), code).run();
+    if (ctx?.waitUntil) ctx.waitUntil(update);
+    else await update;
+  }
   return new Response(value, {
     status: 200,
     headers: {
@@ -404,7 +399,7 @@ async function handleDownloaded(request, env, code) {
   }
   if (!row.one_time) return json({ ok: true, destroyed: false, status: row.status });
   if (row.status === "downloaded") return json({ ok: true, destroyed: true, alreadyDestroyed: true });
-  await ensureAvailable(row, env);
+  ensureAvailable(row);
   const now = Date.now();
   await env.DB.prepare("UPDATE transfers SET status = 'downloaded', downloaded_at = ?, updated_at = ? WHERE code = ?")
     .bind(now, now, code).run();
@@ -416,29 +411,28 @@ async function handleDelete(request, env, code) {
   requireAdmin(request, env);
   const row = await getTransfer(env, code);
   if (row.status === "cancelled" || row.status === "expired" || row.status === "downloaded") {
-    await deleteTransferChunks(env, code);
     return json({ ok: true, code, status: row.status });
   }
-  await expireTransfer(env, code, "cancelled");
+  if (row.expires_at <= Date.now()) return json({ ok: true, code, status: "expired" });
+  const result = await env.DB.prepare("UPDATE transfers SET status = 'cancelled', updated_at = ? WHERE code = ? AND status IN ('uploading', 'ready', 'downloading')")
+    .bind(Date.now(), code).run();
+  if (result.meta.changes) await deleteTransferChunks(env, code);
   return json({ ok: true, code, status: "cancelled" });
+}
+
+// D1 cascades to file and chunk rows. Leave a grace period for 410 responses.
+async function pruneMetadata(env) {
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  const result = await env.DB.prepare(
+    "DELETE FROM transfers WHERE code IN (SELECT code FROM transfers WHERE expires_at <= ? ORDER BY expires_at LIMIT 100)"
+  ).bind(cutoff).run();
+  return result.meta.changes;
 }
 
 async function handleCleanup(request, env) {
   requireAdmin(request, env);
-  const now = Date.now();
-  const rows = await env.DB.prepare(
-    "SELECT code, status, expires_at FROM transfers WHERE (expires_at <= ? AND status IN ('uploading', 'ready', 'downloading')) OR status IN ('cancelled', 'downloaded', 'expired') ORDER BY expires_at ASC LIMIT 50"
-  ).bind(now).all();
-  let cleaned = 0;
-  for (const row of rows.results || []) {
-    if (row.status === "uploading" || row.status === "ready" || row.status === "downloading") {
-      await expireTransfer(env, row.code, "expired");
-    } else {
-      await deleteTransferChunks(env, row.code);
-    }
-    cleaned += 1;
-  }
-  return json({ ok: true, cleaned, scanned: (rows.results || []).length, serverTime: new Date().toISOString() });
+  const cleaned = await pruneMetadata(env);
+  return json({ ok: true, cleaned, serverTime: new Date().toISOString() });
 }
 
 async function route(request, env, ctx) {
@@ -489,17 +483,6 @@ export default {
   },
 
   async scheduled(_controller, env, ctx) {
-    const task = (async () => {
-      const now = Date.now();
-      const rows = await env.DB.prepare(
-        "SELECT code, status FROM transfers WHERE status IN ('uploading', 'ready', 'downloading') AND expires_at <= ? ORDER BY expires_at ASC LIMIT 50"
-      ).bind(now).all();
-      for (const row of rows.results || []) await expireTransfer(env, row.code, "expired");
-      const terminal = await env.DB.prepare(
-        "SELECT code FROM transfers WHERE status IN ('cancelled', 'expired', 'downloaded') AND updated_at < ? ORDER BY updated_at ASC LIMIT 30"
-      ).bind(now - 24 * 60 * 60 * 1000).all();
-      for (const row of terminal.results || []) await deleteTransferChunks(env, row.code);
-    })();
-    ctx.waitUntil(task);
+    ctx.waitUntil(pruneMetadata(env));
   },
 };

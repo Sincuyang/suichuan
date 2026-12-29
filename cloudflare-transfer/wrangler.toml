@@ -20,4 +20,4 @@ binding = "FILES"
 id = "af9f6702717f444a813f33672ec3c921"
 
 [triggers]
-crons = ["*/15 * * * *"]
+crons = ["17 3 * * *"]

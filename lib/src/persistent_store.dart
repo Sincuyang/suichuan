@@ -20,7 +20,28 @@ class PersistentStore extends ChangeNotifier {
   final List<TransferRecord> _history = [];
   String? _defaultPeerId;
   bool _autoSendDefault = false;
-  int _poolRetentionDays = 7;
+  int _poolRetentionDays = 3;
+  Set<String> _members = {};
+  Set<String> get members => Set.unmodifiable(_members);
+  late DateTime inboxStarted;
+
+  Future<void> setMembers(Iterable<String> ids) async {
+    _members = ids.where((id) => peerById(id) != null).toSet();
+    await _preferences.setStringList(_key('members'), _members.toList());
+    for (var i = 0; i < _history.length; ++i) {
+      final item = _history[i];
+      if (item.status == TransferStatus.queued &&
+          !_members.contains(item.peerId)) {
+        _history[i] = item.copyWith(
+          status: TransferStatus.cancelled,
+          error: '已移出共享设备',
+        );
+      }
+    }
+    await _persistHistory();
+    notifyListeners();
+  }
+
   String _relayAuthKey = '';
   String _relayUrl = '';
   bool _loaded = false;
@@ -38,6 +59,16 @@ class PersistentStore extends ChangeNotifier {
 
   Future<void> load() async {
     _preferences = await SharedPreferences.getInstance();
+    final firstUse = _preferences.getInt(_key('inboxStarted'));
+    inboxStarted = DateTime.fromMillisecondsSinceEpoch(
+      firstUse ?? DateTime.now().millisecondsSinceEpoch,
+    );
+    if (firstUse == null) {
+      await _preferences.setInt(
+        _key('inboxStarted'),
+        inboxStarted.millisecondsSinceEpoch,
+      );
+    }
     final identityJson = _preferences.getString(_key('identity'));
     if (identityJson == null) {
       identity = DeviceIdentity(
@@ -59,6 +90,9 @@ class PersistentStore extends ChangeNotifier {
         _decodeList(_preferences.getString(_key('peers')))
             .map(TrustedPeer.fromJson),
       );
+    _members = (_preferences.getStringList(_key('members')) ?? [])
+        .where((id) => peerById(id) != null)
+        .toSet();
     _history
       ..clear()
       ..addAll(
@@ -66,14 +100,41 @@ class PersistentStore extends ChangeNotifier {
             .map(TransferRecord.fromJson),
       );
 
+    final savedDays = _preferences.getInt(_key('poolRetentionDays'));
+    _poolRetentionDays = savedDays ?? (identityJson == null ? 3 : 7);
+    if (savedDays == null) {
+      await _preferences.setInt(_key('poolRetentionDays'), _poolRetentionDays);
+    }
     var interrupted = false;
     for (var index = 0; index < _history.length; index++) {
       final item = _history[index];
       if (item.isActive) {
-        _history[index] = item.copyWith(
-          status: TransferStatus.failed,
-          error: '应用已退出，传输中断',
-        );
+        // Only retry an explicitly queued inbox file. drainOutbox checks the
+        // original size and modification time again before opening the file.
+        final recover =
+            item.status == TransferStatus.sending &&
+            item.direction == TransferDirection.sent &&
+            item.kind != TransferKind.text &&
+            item.batchId != null &&
+            item.filePath != null &&
+            item.fileName != null &&
+            item.sourceModified != null &&
+            _members.contains(item.peerId) &&
+            (_poolRetentionDays == 0 ||
+                DateTime.now().difference(item.createdAt) <
+                    Duration(days: _poolRetentionDays));
+        _history[index] = recover
+            ? item.copyWith(
+                status: TransferStatus.queued,
+                transferred: 0,
+                clearError: true,
+              )
+            : item.copyWith(
+                status: TransferStatus.failed,
+                error: item.status == TransferStatus.paused
+                    ? '上次已暂停，请手动重试'
+                    : '应用已退出，传输中断',
+              );
         interrupted = true;
       }
     }
@@ -82,10 +143,7 @@ class PersistentStore extends ChangeNotifier {
     if (_defaultPeerId != null && peerById(_defaultPeerId!) == null) {
       _defaultPeerId = null;
     }
-    _autoSendDefault =
-        _preferences.getBool(_key('autoSendDefault')) ?? false;
-    _poolRetentionDays =
-        _preferences.getInt(_key('poolRetentionDays')) ?? 7;
+    _autoSendDefault = _preferences.getBool(_key('autoSendDefault')) ?? false;
     _relayAuthKey = _preferences.getString(_key('relayAuthKey')) ?? '';
     if (_relayAuthKey.isEmpty) {
       _relayAuthKey = base64.encode(crypto.randomBytes(32));
@@ -93,10 +151,7 @@ class PersistentStore extends ChangeNotifier {
     }
     _relayUrl =
         _preferences.getString(_key('relayUrl')) ??
-        const String.fromEnvironment(
-          'SUICHUAN_RELAY_URL',
-          defaultValue: '',
-        );
+        const String.fromEnvironment('SUICHUAN_RELAY_URL', defaultValue: '');
     _loaded = true;
     if (interrupted) await _persistHistory();
     notifyListeners();
@@ -144,12 +199,6 @@ class PersistentStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> saveIdentityPublicKey(String publicKey) async {
-    identity = identity.copyWith(publicKey: publicKey);
-    await _persistIdentity();
-    notifyListeners();
-  }
-
   Future<void> upsertPeer(TrustedPeer peer, {bool persist = true}) async {
     final index = _peers.indexWhere((item) => item.id == peer.id);
     if (index >= 0) {
@@ -163,6 +212,7 @@ class PersistentStore extends ChangeNotifier {
 
   Future<void> removePeer(String id) async {
     _peers.removeWhere((peer) => peer.id == id);
+    if (_members.contains(id)) await setMembers(_members.difference({id}));
     if (_defaultPeerId == id) {
       _defaultPeerId = null;
       await _preferences.remove(_key('defaultPeer'));
@@ -189,7 +239,9 @@ class PersistentStore extends ChangeNotifier {
   }
 
   Future<void> setPoolRetentionDays(int value) async {
-    if (value != 0 && value != 1 && value != 7 && value != 30) return;
+    if (value != 0 && value != 1 && value != 3 && value != 7 && value != 30) {
+      return;
+    }
     _poolRetentionDays = value;
     await _preferences.setInt(_key('poolRetentionDays'), value);
     notifyListeners();
@@ -201,7 +253,31 @@ class PersistentStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> addPending(List<TransferRecord> pending) async {
+    _history.insertAll(0, pending.reversed);
+    await _persistHistory();
+    notifyListeners();
+  }
+
+  // Protocol acknowledgements and disk writes stay per chunk. Only the
+  // progress display is coalesced. All status transitions remain immediate.
+  final _clock = Stopwatch()..start();
+  final _lastProgress = <String, int>{};
+  void updateProgress(String id, int bytes) {
+    final index = _history.indexWhere((r) => r.id == id);
+    if (index < 0) return;
+    final r = _history[index];
+    if (!r.isActive || bytes == r.transferred) return;
+    final now = _clock.elapsedMilliseconds;
+    final last = _lastProgress[id];
+    _history[index] = r.copyWith(transferred: bytes);
+    if (last != null && now - last < 80 && bytes < r.size) return;
+    _lastProgress[id] = now;
+    notifyListeners();
+  }
+
   void upsertRecord(TransferRecord record, {bool persist = true}) {
+    if (record.isTerminal) _lastProgress.remove(record.id);
     final index = _history.indexWhere((item) => item.id == record.id);
     if (index >= 0) {
       _history[index] = record;
@@ -210,8 +286,16 @@ class PersistentStore extends ChangeNotifier {
     } else {
       _history.insert(0, record);
     }
-    if (_history.length > 200) {
-      _history.removeRange(200, _history.length);
+    // A history limit must never orphan managed files or evict pending work.
+    if (persist && _history.length > 200) {
+      var old = 0;
+      _history.removeWhere(
+        (r) =>
+            r.isTerminal &&
+            !r.inPool &&
+            r.createdAt.isBefore(inboxStarted) &&
+            ++old > 200,
+      );
     }
     if (persist) unawaited(_persistHistory());
     notifyListeners();

@@ -59,9 +59,9 @@ https://file-transfer.sincuyang-life-workshop.workers.dev
 | `GET` | `/v1/transfers/:code/files/:fileId/chunks/:index` | 公开 | 下载密文分片 |
 | `DELETE` | `/v1/transfers/:code` | 管理密钥 | 取消任务并尽力删除 KV 分片 |
 | `POST` | `/v1/transfers/:code/downloaded` | 完成凭据 | 记录完整下载；一次性任务立即销毁 |
-| `POST` | `/v1/admin/cleanup` | 管理密钥 | 清理过期任务和残留分片 |
+| `POST` | `/v1/admin/cleanup` | 管理密钥 | 手动执行一次过期元数据清理 |
 
-传输码使用浏览器/Worker 密码学安全随机数生成，共 12 位，字符集移除 `0/O/1/I`，随机空间为 60 位。定时触发器每 15 分钟清理过期任务；访问过期任务时也会立即失效并清理。
+传输码使用浏览器/Worker 密码学安全随机数生成，共 12 位，字符集移除 `0/O/1/I`，随机空间为 60 位。分片按 KV TTL 自动过期，接口按时间拒绝过期访问。每天 03:17 UTC 清理过期超过 24 小时的 D1 记录，每次最多 100 条。一次性下载确认和主动取消仍立即尝试删除已上传的分片。
 
 ## 本地开发与测试
 
@@ -80,12 +80,13 @@ $line = Get-Content .dev.vars | Where-Object { $_ -like 'FILE_TRANSFER_ADMIN_TOK
 $env:FILE_TRANSFER_ADMIN_TOKEN = $line.Substring($line.IndexOf('=') + 1)
 $env:TRANSFER_TEST_BASE_URL = 'http://127.0.0.1:8788'
 
-node --test test/crypto.test.mjs
+node --test test/crypto.test.mjs test/quota.test.mjs
+node test/idle-browser.mjs
 node --test test/worker.integration.test.mjs
 node test/browser.e2e.mjs
 ```
 
-浏览器测试使用本机 Edge 和 `playwright-core`，视口为 390×844，不需要额外下载浏览器。测试覆盖：
+浏览器测试使用本机无头 Chrome 和 `playwright-core`，可通过 `CHROME_PATH` 指定 Chrome。空闲测试拦截全部网络请求，无需本地 Worker、密钥或真实云端额度。完整端到端测试的视口为 390×844。测试覆盖：
 
 - 增量 SHA-256、PBKDF2、AES-GCM 和错误密码。
 - 普通文档、多文件、27 MiB 文件拆成 3 个密文片并完整还原。

@@ -1,5 +1,12 @@
 import 'dart:convert';
 import 'dart:math';
+import 'dart:io';
+
+import 'package:flutter/services.dart'
+    show MethodChannel, MissingPluginException, PlatformException;
+
+import 'windows_gcm.dart';
+
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
@@ -118,17 +125,67 @@ class CryptoService {
     return decoded;
   }
 
+  static const _cipherChannel = MethodChannel('suichuan/file-cipher');
+  bool _nativeAvailable = Platform.isWindows || Platform.isAndroid;
+
+  Future<Uint8List?> _fileBlock(
+    List<int> data,
+    SecretKey key,
+    List<int> nonce,
+    List<int> aad,
+    List<int>? tag,
+  ) async {
+    if (!_nativeAvailable || data.length < 16384 || aad.isEmpty) return null;
+    final raw = await key.extractBytes();
+    if (Platform.isWindows) {
+      final output = windowsGcm(raw, nonce, aad, data, tag);
+      if (output == null) _nativeAvailable = false;
+      return output;
+    }
+    Uint8List bytes(List<int> b) => b is Uint8List ? b : Uint8List.fromList(b);
+    try {
+      final output = await _cipherChannel.invokeMethod<Uint8List>('gcm', {
+        'data': bytes(data),
+        'key': bytes(raw),
+        'nonce': bytes(nonce),
+        'aad': bytes(aad),
+        if (tag != null) 'tag': bytes(tag),
+      });
+      if (output == null ||
+          output.length != data.length + (tag == null ? 16 : 0)) {
+        throw StateError('Unexpected AES-GCM output length');
+      }
+      return output;
+    } on MissingPluginException {
+      _nativeAvailable = false;
+    } on PlatformException catch (error) {
+      if (error.code == 'authentication') throw SecretBoxAuthenticationError();
+      if (error.code != 'unsupported') rethrow;
+      _nativeAvailable = false;
+    }
+    return null;
+  }
+
   Future<SecretBox> encryptBytes({
     required List<int> clearBytes,
     required SecretKey secretKey,
     required List<int> nonce,
     required String aad,
-  }) {
+  }) async {
+    final encoded = utf8.encode(aad);
+    final block = await _fileBlock(clearBytes, secretKey, nonce, encoded, null);
+    if (block != null) {
+      return SecretBox(
+        Uint8List.sublistView(block, 0, clearBytes.length),
+        nonce: nonce,
+        mac: Mac(Uint8List.sublistView(block, clearBytes.length)),
+      );
+    }
     return _aes.encrypt(
       clearBytes,
       secretKey: secretKey,
       nonce: nonce,
-      aad: utf8.encode(aad),
+      aad: encoded,
     );
   }
 
@@ -138,11 +195,20 @@ class CryptoService {
     required List<int> macBytes,
     required SecretKey secretKey,
     required String aad,
-  }) {
+  }) async {
+    final encoded = utf8.encode(aad);
+    final block = await _fileBlock(
+      cipherText,
+      secretKey,
+      nonce,
+      encoded,
+      macBytes,
+    );
+    if (block != null) return block;
     return _aes.decrypt(
       SecretBox(cipherText, nonce: nonce, mac: Mac(macBytes)),
       secretKey: secretKey,
-      aad: utf8.encode(aad),
+      aad: encoded,
     );
   }
 

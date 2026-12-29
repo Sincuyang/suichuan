@@ -5,10 +5,10 @@ import path from "node:path";
 
 const baseUrl = process.env.TRANSFER_TEST_BASE_URL || "http://127.0.0.1:8788";
 const adminToken = process.env.FILE_TRANSFER_ADMIN_TOKEN;
-const edgePath = process.env.EDGE_PATH || "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+const chromePath = process.env.CHROME_PATH || "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
 if (!adminToken) throw new Error("FILE_TRANSFER_ADMIN_TOKEN is required");
 
-const browser = await chromium.launch({ executablePath: edgePath, headless: true });
+const browser = await chromium.launch({ executablePath: chromePath, headless: true });
 const context = await browser.newContext({
   viewport: { width: 390, height: 844 },
   acceptDownloads: true,
@@ -55,7 +55,7 @@ async function downloadSingleAndCompare(expectedBytes) {
 try {
   await page.goto(baseUrl, { waitUntil: "networkidle" });
   await page.waitForFunction(() => document.querySelector("#network-status")?.classList.contains("online"));
-  assert.equal(await page.locator("#network-status span").textContent(), "云端服务正常");
+  assert.equal(await page.locator("#network-status span").textContent(), "设备联网");
 
   // 普通文档：一次性下载、错误密码、刷新恢复、销毁后失效。
   const documentBytes = Buffer.from("Cloudflare 外网传输浏览器验收\n普通文档内容保持不变。\n", "utf8");

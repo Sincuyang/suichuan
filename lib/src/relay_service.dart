@@ -74,6 +74,7 @@ class _PendingRelayUpload {
   final String finalPath;
   int writtenBytes = 0;
   int receivedChunks = 0;
+  bool writing = false;
 }
 
 class _ChunkWaiter {
@@ -177,9 +178,7 @@ class RelayService extends ChangeNotifier {
     _presenceRevision++;
     _lastError = null;
     if (!_isValidRelayUrl(normalized)) {
-      _status = normalized.isEmpty
-          ? RelayStatus.disabled
-          : RelayStatus.error;
+      _status = normalized.isEmpty ? RelayStatus.disabled : RelayStatus.error;
       if (normalized.isNotEmpty) {
         _lastError = '中转地址必须使用 wss:// 或 ws://';
       }
@@ -204,9 +203,8 @@ class RelayService extends ChangeNotifier {
     while (_wanted && !_disposed && generation == _generation) {
       WebSocket? socket;
       try {
-        socket = await WebSocket.connect(_url).timeout(
-          const Duration(seconds: 12),
-        );
+        socket = await WebSocket.connect(_url)
+            .timeout(const Duration(seconds: 12));
         if (!_wanted || generation != _generation) {
           await socket.close();
           return;
@@ -357,8 +355,7 @@ class RelayService extends ChangeNotifier {
     _pairingPublicKey = session == null
         ? ''
         : base64.encode(session.publicKey.bytes);
-    _pairingExpiresAt =
-        session?.expiresAt.millisecondsSinceEpoch ?? 0;
+    _pairingExpiresAt = session?.expiresAt.millisecondsSinceEpoch ?? 0;
     _sendPairingPresence();
   }
 
@@ -390,9 +387,7 @@ class RelayService extends ChangeNotifier {
       throw const ProtocolException('对方当前没有开启配对窗口');
     }
     await _ensureConnected();
-    final remotePublicKey = crypto.publicKeyFromBytes(
-      base64.decode(publicKey),
-    );
+    final remotePublicKey = crypto.publicKeyFromBytes(base64.decode(publicKey));
     final localKeyPair = await crypto.newEphemeralKeyPair();
     final localPublicKey = await crypto.publicKeyOf(localKeyPair);
     final pairingKey = await crypto.derivePairingKey(
@@ -423,9 +418,7 @@ class RelayService extends ChangeNotifier {
         'ephemeralPublicKey': base64.encode(localPublicKey.bytes),
         'envelope': envelope,
       });
-      final response = await waiter.future.timeout(
-        const Duration(seconds: 18),
-      );
+      final response = await waiter.future.timeout(const Duration(seconds: 18));
       final clearError = response['clearError'];
       if (clearError is String) throw ProtocolException(clearError);
       final replyEnvelope = response['envelope'];
@@ -438,9 +431,7 @@ class RelayService extends ChangeNotifier {
         aad: 'suichuan-pair-response-v1:$sessionId',
       );
       if (payload['ok'] == false) {
-        throw ProtocolException(
-          payload['error'] as String? ?? '配对码不正确',
-        );
+        throw ProtocolException(payload['error'] as String? ?? '配对码不正确');
       }
       return PairedDevice(
         id: payload['id'] as String,
@@ -633,9 +624,7 @@ class RelayService extends ChangeNotifier {
         'envelope': envelope,
       });
     } on Object catch (error) {
-      final reason = error is ProtocolException
-          ? error.message
-          : '处理中转请求失败';
+      final reason = error is ProtocolException ? error.message : '处理中转请求失败';
       final envelope = await crypto.encryptJson(
         value: {
           'ok': false,
@@ -701,13 +690,9 @@ class RelayService extends ChangeNotifier {
     if (store.recordById(transferId)?.status == TransferStatus.completed) {
       return ack('', true);
     }
-    for (final pending in _uploads.values) {
-      if (pending.senderId == peer.id && pending.transferId == transferId) {
-        return ack(pending.uploadId, false);
-      }
-    }
     final fileName = _safeFileName(payload['fileName'] as String);
-    final mimeType = (payload['mimeType'] as String?) ?? 'application/octet-stream';
+    final mimeType =
+        (payload['mimeType'] as String?) ?? 'application/octet-stream';
     final kind = _kindFromName(fileName, mimeType);
     final fileKeyBytes = base64.decode(payload['fileKey'] as String);
     final prefix = Uint8List.fromList(
@@ -715,6 +700,23 @@ class RelayService extends ChangeNotifier {
     );
     if (fileKeyBytes.length != 32 || prefix.length != 12) {
       throw const ProtocolException('文件加密参数无效');
+    }
+    for (final pending in _uploads.values) {
+      if (pending.senderId != peer.id || pending.transferId != transferId) {
+        continue;
+      }
+      final matches =
+          pending.totalSize == size &&
+          listEquals(pending.noncePrefix, prefix) &&
+          listEquals(await pending.fileKey.extractBytes(), fileKeyBytes);
+      if (_uploads[pending.uploadId] != pending || pending.writing) {
+        throw const ProtocolException('接收端正忙，请稍后重试');
+      }
+      if (matches) return ack(pending.uploadId, false);
+      _uploads.remove(pending.uploadId);
+      await pending.file.close();
+      await _deleteIfExists(pending.tempPath);
+      break;
     }
     final directory = await receiveDirectory();
     await directory.create(recursive: true);
@@ -747,11 +749,13 @@ class RelayService extends ChangeNotifier {
         createdAt: now,
         fileName: fileName,
         filePath: finalFile.path,
+        partialId: uploadId,
         mimeType: mimeType,
         size: size,
       ),
       persist: false,
     );
+    await store.persistHistory();
     return ack(uploadId, false);
   }
 
@@ -795,29 +799,21 @@ class RelayService extends ChangeNotifier {
         pending.receivedChunks != expectedChunks) {
       throw const ProtocolException('文件尚未完整接收，不能完成');
     }
-    await pending.file.flush();
-    await pending.file.close();
-    _uploads.remove(uploadId);
+    if (pending.writing) throw const ProtocolException('正在写入文件');
+    pending.writing = true;
+
     try {
-      await File(pending.tempPath).rename(pending.finalPath);
-    } catch (_) {
-      await _deleteIfExists(pending.tempPath);
-      rethrow;
-    }
-    final record = store.recordById(pending.transferId);
-    final completedAt = DateTime.now();
-    if (record != null) {
-      store.upsertRecord(
-        record.copyWith(
-          status: TransferStatus.completed,
-          transferred: pending.totalSize,
-          filePath: pending.finalPath,
-          clearError: true,
-          completedAt: completedAt,
-          inPool: true,
-          poolAddedAt: completedAt,
-        ),
+      await finishIncomingFile(
+        store: store,
+        transferId: pending.transferId,
+        uploadId: uploadId,
+        handle: pending.file,
+        tempPath: pending.tempPath,
+        finalPath: pending.finalPath,
       );
+    } finally {
+      _uploads.remove(uploadId);
+      pending.writing = false;
     }
     _completedUploads[uploadId] = pending.transferId;
     if (_completedUploads.length > 100) {
@@ -831,19 +827,19 @@ class RelayService extends ChangeNotifier {
     Map<String, dynamic> payload,
   ) async {
     final uploadId = payload['uploadId'] as String;
-    final pending = _uploads.remove(uploadId);
-    if (pending != null && pending.senderId == peer.id) {
+    final pending = _uploads[uploadId];
+    if (pending != null && pending.senderId == peer.id && !pending.writing) {
+      _uploads.remove(uploadId);
       try {
         await pending.file.close();
       } catch (_) {}
       await _deleteIfExists(pending.tempPath);
       final record = store.recordById(pending.transferId);
-      if (record != null && !record.isTerminal) {
+      if (record != null &&
+          record.partialId == uploadId &&
+          !record.isTerminal) {
         store.upsertRecord(
-          record.copyWith(
-            status: TransferStatus.cancelled,
-            error: '发送方已取消',
-          ),
+          record.copyWith(status: TransferStatus.cancelled, error: '发送方已取消'),
         );
       }
     }
@@ -943,22 +939,17 @@ class RelayService extends ChangeNotifier {
     final fileKey = SecretKey(crypto.randomBytes(32));
     final fileKeyBytes = await fileKey.extractBytes();
     final noncePrefix = crypto.fileNoncePrefix();
-    final init = await _requestWithRetry(
-      peer,
-      'file_init',
-      {
-        'kind': 'file',
-        'transferId': transferId,
-        'fileName': fileName,
-        'size': size,
-        'fileKind': kind.name,
-        'mimeType': mimeType,
-        'fileKey': base64.encode(fileKeyBytes),
-        'noncePrefix': base64.encode(noncePrefix),
-        'timestamp': DateTime.now().millisecondsSinceEpoch,
-      },
-      job: job,
-    );
+    final init = await _requestWithRetry(peer, 'file_init', {
+      'kind': 'file',
+      'transferId': transferId,
+      'fileName': fileName,
+      'size': size,
+      'fileKind': kind.name,
+      'mimeType': mimeType,
+      'fileKey': base64.encode(fileKeyBytes),
+      'noncePrefix': base64.encode(noncePrefix),
+      'timestamp': DateTime.now().millisecondsSinceEpoch,
+    }, job: job);
     if (init['alreadyCompleted'] == true) {
       onProgress(size);
       return;
@@ -968,16 +959,14 @@ class RelayService extends ChangeNotifier {
     var transmitted = 0;
     var uploadIdValue = uploadId;
     try {
-      final status = await _requestWithRetry(
-        peer,
-        'file_status',
-        {'uploadId': uploadIdValue},
-        job: job,
-      );
+      final status = await _requestWithRetry(peer, 'file_status', {
+        'uploadId': uploadIdValue,
+      }, job: job);
       transmitted = status['writtenBytes'] as int;
       onProgress(transmitted);
       final input = await source.open();
       try {
+        var stalled = 0;
         outer:
         while (transmitted < size) {
           await job.checkpoint();
@@ -985,6 +974,9 @@ class RelayService extends ChangeNotifier {
           final length = min(chunkSize, size - transmitted);
           await input.setPosition(transmitted);
           final clear = await input.read(length);
+          if (clear.length != length) {
+            throw const ProtocolException('发送期间源文件发生变化');
+          }
           final nonce = crypto.chunkNonce(noncePrefix, index);
           final box = await crypto.encryptBytes(
             clearBytes: clear,
@@ -992,7 +984,6 @@ class RelayService extends ChangeNotifier {
             nonce: nonce,
             aad: fileChunkAad(uploadIdValue, index),
           );
-          var retries = 0;
           while (true) {
             await job.checkpoint();
             try {
@@ -1004,20 +995,30 @@ class RelayService extends ChangeNotifier {
                 box: box,
               );
               if (ack['ok'] == true) {
+                stalled = 0;
                 transmitted += clear.length;
                 onProgress(transmitted);
                 break;
               }
-              transmitted =
-                  (ack['receivedChunks'] as int? ?? 0) * chunkSize;
-              onProgress(min(transmitted, size));
+              final received = ack['receivedChunks'] as int?;
+              if (received == null ||
+                  received < 0 ||
+                  received > (size + chunkSize - 1) ~/ chunkSize) {
+                throw const ProtocolException('接收进度无效');
+              }
+              if (++stalled > 4) {
+                throw const ProtocolException('接收端多次写入失败，请检查存储空间后重试');
+              }
+              await Future<void>.delayed(Duration(milliseconds: 500 * stalled));
+              transmitted = min(received * chunkSize, size);
+              onProgress(transmitted);
               continue outer;
             } on RelayUnavailable {
-              retries++;
+              stalled++;
             } on TimeoutException {
-              retries++;
+              stalled++;
             }
-            if (retries > 80) {
+            if (stalled > 6) {
               throw const ProtocolException('网络多次中断，文件未能完整发送');
             }
             await _waitConnected(job);
@@ -1029,6 +1030,7 @@ class RelayService extends ChangeNotifier {
                 job: job,
                 patience: const Duration(seconds: 45),
               );
+              if ((confirmed['writtenBytes'] as int) > transmitted) stalled = 0;
               transmitted = confirmed['writtenBytes'] as int;
               onProgress(min(transmitted, size));
               continue outer;
@@ -1043,16 +1045,11 @@ class RelayService extends ChangeNotifier {
       } finally {
         await input.close();
       }
-      final complete = await _requestWithRetry(
-        peer,
-        'file_complete',
-        {
-          'uploadId': uploadIdValue,
-          'transferId': transferId,
-          'timestamp': DateTime.now().millisecondsSinceEpoch,
-        },
-        job: job,
-      );
+      final complete = await _requestWithRetry(peer, 'file_complete', {
+        'uploadId': uploadIdValue,
+        'transferId': transferId,
+        'timestamp': DateTime.now().millisecondsSinceEpoch,
+      }, job: job);
       if (complete['transferId'] != transferId) {
         throw const ProtocolException('文件完成确认不匹配');
       }
@@ -1061,6 +1058,7 @@ class RelayService extends ChangeNotifier {
       unawaited(_cancelRemote(peer, uploadIdValue));
       rethrow;
     } on ProtocolException {
+      unawaited(_cancelRemote(peer, uploadIdValue));
       rethrow;
     } catch (_) {
       unawaited(_cancelRemote(peer, uploadIdValue));
@@ -1094,9 +1092,7 @@ class RelayService extends ChangeNotifier {
     frame.setRange(85, frame.length, box.cipherText);
     try {
       _sendBinary(frame);
-      return await waiter.completer.future.timeout(
-        const Duration(seconds: 25),
-      );
+      return await waiter.completer.future.timeout(const Duration(seconds: 25));
     } finally {
       _chunkWaiters.remove(ackId);
     }
@@ -1122,8 +1118,7 @@ class RelayService extends ChangeNotifier {
       final clear = await crypto.decryptJson(
         envelope: Map<String, dynamic>.from(message['envelope'] as Map),
         secretKey: waiter.sessionKey,
-        aad:
-            'suichuan-relay-chunk-ack-v1:${waiter.uploadId}:${waiter.index}',
+        aad: 'suichuan-relay-chunk-ack-v1:${waiter.uploadId}:${waiter.index}',
       );
       waiter.completer.complete(clear);
     } catch (_) {
@@ -1141,6 +1136,8 @@ class RelayService extends ChangeNotifier {
     final index = ByteData.sublistView(frame).getUint32(65, Endian.big);
     final pending = _uploads[uploadId];
     if (pending == null || pending.senderId != senderId) return;
+    if (pending.writing) return;
+    pending.writing = true;
     Map<String, dynamic> acknowledgement;
     try {
       if (index < pending.receivedChunks) {
@@ -1152,14 +1149,15 @@ class RelayService extends ChangeNotifier {
         };
       } else {
         final clear = await crypto.decryptBytes(
-          cipherText: frame.sublist(85),
+          cipherText: Uint8List.sublistView(frame, 85),
           nonce: crypto.chunkNonce(pending.noncePrefix, index),
-          macBytes: frame.sublist(69, 85),
+          macBytes: Uint8List.sublistView(frame, 69, 85),
           secretKey: pending.fileKey,
           aad: fileChunkAad(uploadId, index),
         );
         if (clear.isEmpty ||
-            pending.writtenBytes + clear.length > pending.totalSize) {
+            clear.length !=
+                min(fileChunkSize, pending.totalSize - pending.writtenBytes)) {
           throw const ProtocolException('分块大小无效');
         }
         await pending.file.setPosition(pending.writtenBytes);
@@ -1167,22 +1165,12 @@ class RelayService extends ChangeNotifier {
         pending.writtenBytes += clear.length;
         pending.receivedChunks++;
         acknowledgement = {'ok': true, 'index': index};
-        final record = store.recordById(pending.transferId);
-        if (record != null) {
-          store.upsertRecord(
-            record.copyWith(
-              status: TransferStatus.receiving,
-              transferred: pending.writtenBytes,
-            ),
-            persist: false,
-          );
-        }
+        store.updateProgress(pending.transferId, pending.writtenBytes);
       }
     } catch (_) {
-      acknowledgement = {
-        'ok': false,
-        'receivedChunks': pending.receivedChunks,
-      };
+      acknowledgement = {'ok': false, 'receivedChunks': pending.receivedChunks};
+    } finally {
+      pending.writing = false;
     }
     final peer = store.peerById(senderId);
     if (peer == null) return;
@@ -1192,17 +1180,11 @@ class RelayService extends ChangeNotifier {
       secretKey: sessionKey,
       aad: 'suichuan-relay-chunk-ack-v1:$uploadId:$index',
     );
-    _sendRelay(senderId, {
-      'm': 'chunk_ack',
-      'id': ackId,
-      'envelope': envelope,
-    });
+    _sendRelay(senderId, {'m': 'chunk_ack', 'id': ackId, 'envelope': envelope});
   }
 
   String _bytesHex(List<int> bytes) {
-    return bytes
-        .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
-        .join();
+    return bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
   }
 
   Future<void> _cancelRemote(TrustedPeer peer, String uploadId) async {
@@ -1289,9 +1271,7 @@ class RelayService extends ChangeNotifier {
     final stem = p.basenameWithoutExtension(fileName);
     var counter = 1;
     while (candidate.existsSync()) {
-      candidate = File(
-        p.join(directory.path, '$stem ($counter)$extension'),
-      );
+      candidate = File(p.join(directory.path, '$stem ($counter)$extension'));
       counter++;
     }
     return candidate;

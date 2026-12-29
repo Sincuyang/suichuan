@@ -20,7 +20,7 @@ docker compose up -d --build
 curl https://relay.example.com/healthz
 ```
 
-在随传 App 顶部点击“公网中转”，填写：
+在随传中选择「更多 → 配对与单独发送 → 公网中转」，填写服务地址。
 
 ```text
 wss://relay.example.com

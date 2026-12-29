@@ -194,6 +194,7 @@ class _PoolViewState extends State<PoolView> {
               },
               itemBuilder: (_) => const [
                 PopupMenuItem(value: 1, child: Text('1 天后清理')),
+                PopupMenuItem(value: 3, child: Text('3 天后清理')),
                 PopupMenuItem(value: 7, child: Text('7 天后清理')),
                 PopupMenuItem(value: 30, child: Text('30 天后清理')),
                 PopupMenuItem(value: 0, child: Text('不自动清理')),
