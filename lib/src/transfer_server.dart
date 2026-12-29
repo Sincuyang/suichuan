@@ -166,12 +166,17 @@ class TransferServer {
     required this.store,
     required this.pairing,
     required this.receiveDirectory,
+    this.onPeerContact,
+    this.onDuplex,
   });
 
   final CryptoService crypto;
   final PersistentStore store;
   final PairingSessionHolder pairing;
   final ReceiveDirectoryProvider receiveDirectory;
+  final void Function(TrustedPeer peer, String address, int port)?
+  onPeerContact;
+  final void Function(TrustedPeer, WebSocket)? onDuplex;
   final Map<String, _PendingUpload> _uploads = {};
   final Map<String, _CompletedUpload> _completedUploads = {};
   HttpServer? _server;
@@ -251,6 +256,35 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
         return;
       }
 
+      if (request.uri.path == '/api/v1/duplex' &&
+          onDuplex != null &&
+          WebSocketTransformer.isUpgradeRequest(request)) {
+        final peer = _authenticatedPeer(request);
+        final socket = await WebSocketTransformer.upgrade(
+          request,
+          compression: CompressionOptions.compressionOff,
+        );
+        onDuplex!(peer, socket);
+        return;
+      }
+
+      if (request.method == 'POST' && request.uri.path == '/api/v1/presence') {
+        final peer = _authenticatedPeer(request);
+        final data = await _readBody(request, limit: 4096);
+        final payload = await crypto.decryptJson(
+          envelope: _decodeMap(data),
+          secretKey: await _sessionKeyFor(peer),
+          aad: 'suichuan-presence-v1:${peer.id}:${store.identity.id}',
+        );
+        _validateTimestamp(payload);
+        _peerContact(request, peer, payload);
+        _writeJson(response, HttpStatus.ok, {
+          'ok': true,
+          'duplex': onDuplex != null,
+        });
+        return;
+      }
+
       if (request.method == 'POST' &&
           request.uri.path == '/api/v1/transfers/text') {
         await _handleText(request);
@@ -289,6 +323,19 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
         await response.close();
       } catch (_) {}
     }
+  }
+
+  // Only use the socket's actual remote address and a listening port from
+  // validated metadata. The TCP source port is ephemeral and cannot receive.
+  void _peerContact(
+    HttpRequest request,
+    TrustedPeer peer,
+    Map<String, dynamic> payload,
+  ) {
+    final address = request.connectionInfo?.remoteAddress.address;
+    final port = payload['senderPort'] ?? peer.port;
+    if (address == null || port is! int || port < 1 || port > 65535) return;
+    onPeerContact?.call(peer, address, port);
   }
 
   Future<void> _handlePair(HttpRequest request) async {
@@ -344,6 +391,7 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
     );
     pairing.current = null;
     await store.upsertPeer(peer);
+    _peerContact(request, peer, payload);
 
     final sessionPublicKey = base64.encode(session.publicKey.bytes);
     final reply = await crypto.encryptJson(
@@ -380,6 +428,7 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
     if (text.isEmpty || utf8.encode(text).length > 256 * 1024) {
       throw const ProtocolException('文字内容为空或超过 256 KiB');
     }
+    _peerContact(request, peer, payload);
 
     final existing = store.recordById(transferId);
     if (existing == null || existing.status != TransferStatus.completed) {
@@ -430,6 +479,7 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
     if (size == null || size < 0 || size > 1024 * 1024 * 1024 * 1024) {
       throw const ProtocolException('文件大小无效');
     }
+    _peerContact(request, peer, payload);
 
     final chunkSize =
         size >= lanChunkSize && payload['maxChunkSize'] == lanChunkSize
@@ -867,10 +917,13 @@ code{background:#e7f3f1;padding:4px 8px;border-radius:8px}</style>
 
   void _safeWriteError(HttpResponse response, int statusCode, String message) {
     try {
-      if (response.headers.contentType == null) {
-        _writeJson(response, statusCode, {'ok': false, 'error': message});
-      }
-    } catch (_) {}
+      // A default Content-Type does not mean a response has been sent.
+      _writeJson(response, statusCode, {'ok': false, 'error': message});
+    } on StateError {
+      // Headers were already sent, e.g. the client disconnected mid-response.
+    } on IOException {
+      // The connection was closed before the error could be delivered.
+    }
   }
 
   String _escapeHtml(String value) {

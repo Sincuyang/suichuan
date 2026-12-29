@@ -56,6 +56,10 @@ class AppController extends ChangeNotifier {
   DiscoveryService? _discovery;
   TransferClient? _client;
   RelayService? _relay;
+  final _links = <String, RelayService>{};
+  final _openingLinks = <String>{};
+  final _dialed = <String>{};
+  final _retryLinks = <String>{};
   Timer? _pruneTimer;
   Timer? _pairingTimer;
   Timer? _poolTimer;
@@ -67,6 +71,7 @@ class AppController extends ChangeNotifier {
   List<String> localAddresses = [];
   final Map<String, DiscoveredDevice> _discovered = {};
   final Map<String, DiscoveredDevice> _manualDevices = {};
+  final Map<String, Object> _routeChecks = {};
   final Map<String, TransferJob> _jobs = {};
   final List<DraftFile> _draftFiles = [];
   String _composerText = '';
@@ -156,10 +161,13 @@ class AppController extends ChangeNotifier {
       store: store,
       pairing: pairing,
       receiveDirectory: _ensurePoolDirectory,
+      onPeerContact: _onPeerContact,
+      onDuplex: (peer, socket) => unawaited(_attachLink(peer, socket, false)),
     );
     try {
       await server.start();
       _server = server;
+      _client!.listeningPort = server.port;
     } on SocketException {
       _initializationError = '无法启动局域网接收，请检查网络权限后重启随传';
     }
@@ -174,15 +182,18 @@ class AppController extends ChangeNotifier {
         name: store.identity.name,
         platform: currentPlatform(),
         onDevice: _onDeviceSeen,
+        onNetworkChanged: (addresses, ready) {
+          if (_disposed) return;
+          localAddresses = addresses;
+          final error = ready ? null : '设备发现暂时中断，正在自动重试。仍可使用地址直连。';
+          if (_initializationError != error || ready) {
+            _initializationError = error;
+            notifyListeners();
+          }
+        },
       );
-      final addresses = localIpv4Addresses();
-      try {
-        await discovery.start(transferPort: server.port);
-        _discovery = discovery;
-      } catch (error) {
-        _initializationError = '无法监听局域网发现端口：$error';
-      }
-      localAddresses = await addresses;
+      _discovery = discovery;
+      await discovery.start(transferPort: server.port);
       if (_disposed) {
         await discovery.stop();
         return;
@@ -244,6 +255,12 @@ class AppController extends ChangeNotifier {
   }
 
   void _storeChanged() {
+    for (final entry in _links.entries.toList()) {
+      if (!entry.value.matchesLocal(store.peerById(entry.key))) {
+        _links.remove(entry.key)?.dispose();
+        _dialed.remove(entry.key);
+      }
+    }
     if (!_disposed) notifyListeners();
   }
 
@@ -255,6 +272,11 @@ class AppController extends ChangeNotifier {
   void _onDeviceSeen(DiscoveredDevice device) {
     final previous = _discovered[device.id];
     _discovered[device.id] = device;
+    if (previous == null ||
+        previous.address != device.address ||
+        previous.port != device.port) {
+      _announceToPairedDevice(device);
+    }
     // Broadcast and multicast may report the same peer several times.
     // Update lastSeen for expiry without rebuilding the entire inbox.
     if (previous != null &&
@@ -273,10 +295,188 @@ class AppController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
+  Future<void> restartDiscovery() async {
+    await _discovery?.refresh(force: true);
+    if (!_disposed) await drainOutbox();
+  }
+
+  void _announceToPairedDevice(DiscoveredDevice device) {
+    final peer = store.peerById(device.id);
+    if (peer != null && !_disposed && _openingLinks.add(peer.id)) {
+      unawaited(
+        _openLink(
+          peer,
+          device,
+        ).whenComplete(() => _openingLinks.remove(peer.id)),
+      );
+    }
+  }
+
+  Future<void> _openLink(TrustedPeer peer, DiscoveredDevice device) async {
+    final id = peer.id;
+    if (_links.containsKey(id) || _client == null) return;
+    if (!await _client!.announceTo(peer, device) ||
+        _disposed ||
+        _links.containsKey(id) ||
+        store.peerById(id)?.token != peer.token) {
+      return;
+    }
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 4)
+      ..findProxy = (_) => 'DIRECT';
+    try {
+      final socket = await WebSocket.connect(
+        Uri(
+          scheme: 'ws',
+          host: device.address,
+          port: device.port,
+          path: '/api/v1/duplex',
+        ).toString(),
+        customClient: client,
+        headers: {'x-device-id': store.identity.id},
+        compression: CompressionOptions.compressionOff,
+      ).timeout(const Duration(seconds: 6));
+      unawaited(_attachLink(peer, socket, true));
+    } on Object {
+      if (!_disposed) _retryLinks.add(id);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<void> _attachLink(
+    TrustedPeer peer,
+    WebSocket socket,
+    bool dialed,
+  ) async {
+    final id = peer.id;
+    if (_disposed || store.peerById(id)?.token != peer.token) {
+      await socket.close();
+      return;
+    }
+    final link = RelayService(
+      crypto: crypto,
+      store: store,
+      pairing: pairing,
+      receiveDirectory: _ensurePoolDirectory,
+    );
+    try {
+      await link.runLocal(
+        peer: peer,
+        socket: socket,
+        onReady: () {
+          // If both ends dial simultaneously, retain the same socket at both ends.
+          final current = _links[id];
+          final preferDialed = store.identity.id.compareTo(id) < 0;
+          if (_disposed ||
+              (current != null &&
+                  (_dialed.contains(id) == preferDialed ||
+                      dialed != preferDialed))) {
+            link.dispose();
+            return;
+          }
+          _links[id] = link;
+          if (dialed) {
+            _dialed.add(id);
+          } else {
+            _dialed.remove(id);
+          }
+          current?.dispose();
+          _retryLinks.remove(id);
+          notifyListeners();
+          unawaited(drainOutbox());
+        },
+      );
+    } finally {
+      if (_links[id] == link) {
+        _links.remove(id);
+        _dialed.remove(id);
+        if (!_disposed) notifyListeners();
+      }
+      if (!_disposed && dialed && !_links.containsKey(id)) _retryLinks.add(id);
+    }
+  }
+
+  void _onPeerContact(TrustedPeer peer, String address, int port) {
+    if (_disposed) return;
+    final known = _discovered[peer.id] ?? _manualDevices[peer.id];
+    if (known != null &&
+        known.address == address &&
+        known.port == port &&
+        DateTime.now().difference(known.lastSeen) <
+            const Duration(seconds: 5)) {
+      return;
+    }
+    unawaited(_checkRoute(peer, address, port));
+  }
+
+  // Receipt proves the inbound path only. Confirm that the same device
+  // answers in the opposite direction before waking queued deliveries.
+  Future<void> _checkRoute(TrustedPeer peer, String address, int port) async {
+    final client = _client;
+    if (client == null || _disposed) return;
+    final id = peer.id;
+    final check = Object();
+    _routeChecks[id] = check;
+    final reachable = await client.canReach(id, address, port);
+    if (_disposed || _routeChecks[id] != check) return;
+    _routeChecks.remove(id);
+    if (store.peerById(id)?.token != peer.token) return;
+    final current = _manualDevices[id];
+    if (!reachable) {
+      if (current?.address == address && current?.port == port) {
+        _manualDevices.remove(id);
+        notifyListeners();
+      }
+      return;
+    }
+    final changed = current?.address != address || current?.port != port;
+    _manualDevices[id] = DiscoveredDevice(
+      id: id,
+      name: peer.name,
+      platform: peer.platform,
+      address: address,
+      port: port,
+      lastSeen: DateTime.now(),
+    );
+    if (changed) {
+      notifyListeners();
+      unawaited(drainOutbox());
+    }
+  }
+
   void _pruneDevices() {
+    for (final id in _retryLinks.toList()) {
+      _retryLinks.remove(id);
+      final device = _discovered[id] ?? _manualDevices[id];
+      if (device != null && !_links.containsKey(id)) {
+        _announceToPairedDevice(device);
+      }
+    }
     final threshold = DateTime.now().subtract(const Duration(seconds: 10));
     final before = _discovered.length;
-    _discovered.removeWhere((_, device) => device.lastSeen.isBefore(threshold));
+    _discovered.removeWhere((id, device) {
+      if (!device.lastSeen.isBefore(threshold)) return false;
+      // A missed broadcast should not discard a working direct connection.
+      final peer = store.peerById(id);
+      if (peer != null && !_routeChecks.containsKey(id)) {
+        unawaited(_checkRoute(peer, device.address, device.port));
+      }
+      return true;
+    });
+    // Manual and reverse routes have no UDP heartbeat. Check only active
+    // fallback routes and stop checking as soon as a device goes away.
+    for (final device in _manualDevices.values.toList()) {
+      if (_discovered.containsKey(device.id) ||
+          _routeChecks.containsKey(device.id) ||
+          !device.lastSeen.isBefore(threshold)) {
+        continue;
+      }
+      final peer = store.peerById(device.id);
+      if (peer != null) {
+        unawaited(_checkRoute(peer, device.address, device.port));
+      }
+    }
     if (before != _discovered.length && !_disposed) notifyListeners();
   }
 
@@ -284,6 +484,10 @@ class AppController extends ChangeNotifier {
     final merged = <String, DiscoveredDevice>{..._discovered};
     for (final entry in _manualDevices.entries) {
       merged.putIfAbsent(entry.key, () => entry.value);
+    }
+    for (final id in _links.keys) {
+      final linked = _linkedDevice(id);
+      if (linked != null) merged.putIfAbsent(id, () => linked);
     }
     final relay = _relay;
     if (relay != null && relay.isConnected) {
@@ -306,23 +510,38 @@ class AppController extends ChangeNotifier {
       ..sort((a, b) => b.lastSeen.compareTo(a.lastSeen));
   }
 
-  DiscoveredDevice? discoveredById(String id) => _discovered[id];
+  DiscoveredDevice? _linkedDevice(String id) {
+    final peer = store.peerById(id);
+    if (peer == null || !_links.containsKey(id)) return null;
+    return DiscoveredDevice(
+      id: id,
+      name: peer.name,
+      platform: peer.platform,
+      address: 'duplex',
+      port: 0,
+      lastSeen: DateTime.now(),
+    );
+  }
+
+  DiscoveredDevice? discoveredById(String id) =>
+      _discovered[id] ?? _manualDevices[id] ?? _linkedDevice(id);
 
   bool isOnline(String peerId) {
-    return _discovered.containsKey(peerId) ||
+    return _links.containsKey(peerId) ||
+        _discovered.containsKey(peerId) ||
         _manualDevices.containsKey(peerId) ||
         (_relay?.isConnected == true && _relay?.deviceById(peerId) != null);
   }
 
   bool isRelayOnly(String peerId) {
-    return _discovered[peerId] == null &&
+    return discoveredById(peerId) == null &&
         _relay?.isConnected == true &&
         _relay?.deviceById(peerId) != null;
   }
 
   TrustedPeer? onlinePeer(String peerId) {
     final peer = store.peerById(peerId);
-    final discovered = _discovered[peerId];
+    final discovered = discoveredById(peerId);
     if (peer == null) return null;
     if (discovered != null) {
       return peer.copyWith(
@@ -330,15 +549,6 @@ class AppController extends ChangeNotifier {
         address: discovered.address,
         port: discovered.port,
         lastSeen: discovered.lastSeen,
-      );
-    }
-    final manual = _manualDevices[peerId];
-    if (manual != null) {
-      return peer.copyWith(
-        name: manual.name,
-        address: manual.address,
-        port: manual.port,
-        lastSeen: DateTime.now(),
       );
     }
     final relayDevice = _relay?.isConnected == true
@@ -400,7 +610,9 @@ class AppController extends ChangeNotifier {
     if (uri == null || uri.host.isEmpty || uri.port <= 0 || uri.port > 65535) {
       return '地址格式应为 192.168.1.2:端口';
     }
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 4)
+      ..findProxy = (_) => 'DIRECT';
     try {
       final request = await client.getUrl(
         Uri(
@@ -410,6 +622,7 @@ class AppController extends ChangeNotifier {
           path: '/api/v1/info',
         ),
       );
+      request.followRedirects = false;
       final response = await request.close().timeout(
         const Duration(seconds: 5),
       );
@@ -437,7 +650,9 @@ class AppController extends ChangeNotifier {
         pairingExpiresAt: data['pairingExpiresAt'] as int?,
       );
       if (device.id == store.identity.id) return '这是本机地址，请输入另一台设备的地址';
+      _routeChecks.remove(device.id);
       _manualDevices[device.id] = device;
+      _announceToPairedDevice(device);
       unawaited(drainOutbox());
       if (!_disposed) notifyListeners();
       return null;
@@ -593,7 +808,8 @@ class AppController extends ChangeNotifier {
           lastSeen: DateTime.now(),
         ),
       );
-      if (target.address != 'relay') {
+      if (paired.address != 'relay') {
+        _routeChecks.remove(paired.id);
         _manualDevices[paired.id] = DiscoveredDevice(
           id: paired.id,
           name: paired.name,
@@ -602,6 +818,7 @@ class AppController extends ChangeNotifier {
           port: target.port,
           lastSeen: DateTime.now(),
         );
+        _announceToPairedDevice(_manualDevices[paired.id]!);
       }
       selectOnlyPeer(paired.id);
       if (store.defaultPeerId == null) {
@@ -690,19 +907,23 @@ class AppController extends ChangeNotifier {
         continue;
       }
       final name = p.basename(path);
-      pending.add(DraftFile(
-        id: crypto.randomHex(12),
-        path: path,
-        name: name,
-        size: stat.size,
-        kind: _kindFromName(name, mimeType: null),
-      ));
+      pending.add(
+        DraftFile(
+          id: crypto.randomHex(12),
+          path: path,
+          name: name,
+          size: stat.size,
+          kind: _kindFromName(name, mimeType: null),
+        ),
+      );
     }
     if (_disposed) return '';
     // Check again at commit time, in case another drop finished during stat.
     final existing = _draftFiles.map((d) => p.canonicalize(d.path)).toSet();
     final before = _draftFiles.length;
-    _draftFiles.addAll(pending.where((d) => !existing.contains(p.canonicalize(d.path))));
+    _draftFiles.addAll(
+      pending.where((d) => !existing.contains(p.canonicalize(d.path))),
+    );
     final added = _draftFiles.length - before;
     duplicate += pending.length - added;
     if (added > 0) notifyListeners();
@@ -920,8 +1141,9 @@ class AppController extends ChangeNotifier {
       persist: false,
     );
     try {
-      if (peer.address == 'relay') {
-        await _relay!.sendText(peer: peer, transferId: id, text: text);
+      final channel = _channelFor(peer);
+      if (channel != null) {
+        await channel.sendText(peer: peer, transferId: id, text: text);
       } else {
         try {
           await _client!.sendText(
@@ -1029,8 +1251,9 @@ class AppController extends ChangeNotifier {
         store.updateProgress(id, transferred);
       }
 
-      if (peer.address == 'relay') {
-        await _relay!.sendFile(
+      final channel = _channelFor(peer);
+      if (channel != null) {
+        await channel.sendFile(
           peer: peer,
           transferId: id,
           filePath: draft.path,
@@ -1137,6 +1360,16 @@ class AppController extends ChangeNotifier {
   }
 
   bool hasJob(String id) => _jobs.containsKey(id);
+
+  RelayService? _channelFor(TrustedPeer peer) {
+    if (peer.address == 'relay') return _relay;
+    // A received UDP packet alone doesn't prove a TCP route back.
+    final direct = _manualDevices[peer.id];
+    if (direct?.address == peer.address && direct?.port == peer.port) {
+      return null;
+    }
+    return _links[peer.id];
+  }
 
   String _describeError(Object error) {
     if (error is ProtocolException) return error.message;
@@ -1314,6 +1547,10 @@ class AppController extends ChangeNotifier {
     _pairingTimer?.cancel();
     _poolTimer?.cancel();
     _client?.dispose();
+    for (final link in _links.values) {
+      link.dispose();
+    }
+    _links.clear();
     _relay?.removeListener(_relayChanged);
     _relay?.dispose();
     unawaited(_discovery?.stop() ?? Future.value());

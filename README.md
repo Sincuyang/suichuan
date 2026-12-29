@@ -2,24 +2,36 @@
 
 在 Android 手机、平板和 Windows 电脑之间传文字、照片、视频和大文件。无需注册或登录，同一 Wi-Fi 下配对后就能直传。收发内容集中在一个可搜索的收件箱，临时文件到期自动清理。
 
-## 下载 v2.0.5
+## 下载 v2.0.7
 
-Windows 现在可以把一组文件拖进随传，核对收件设备后一次发送。已送达和已接收的文件都能复制，Windows 另存时还可以选择目标文件夹。
+**手机能发到电脑，电脑却显示手机离线？** 请把两端都升级到 v2.0.7。手机主动连接电脑后，电脑可以沿同一条连接回传文字和文件。原配对和待发队列会保留，连接恢复后无需重新添加文件。
 
 | 设备 | 下载 | 安装方式 |
 | --- | --- | --- |
-| Android 7.0 及以上，ARM64 | [下载 APK · 25.2 MiB](https://github.com/Sincuyang/suichuan/releases/download/v2.0.5/suichuan-2.0.5-arm64.apk) | 打开 APK 安装。更新时直接覆盖同签名旧版，请勿先卸载或清除应用数据 |
-| Windows x64 | [下载 ZIP · 12.4 MiB](https://github.com/Sincuyang/suichuan/releases/download/v2.0.5/suichuan-2.0.5-x64.zip) | 完整解压到新目录，运行 `suichuan.exe`，保留同目录的 DLL 和 data 文件夹 |
+| Android 7.0 及以上，ARM64 | [下载标准 APK · 25.2 MiB](https://github.com/Sincuyang/suichuan/releases/download/v2.0.7/suichuan-2.0.7-arm64.apk) | 首次安装或从 GitHub v2.0.3、v2.0.5 升级，请选此包 |
+| Windows x64 | [下载 ZIP · 12.4 MiB](https://github.com/Sincuyang/suichuan/releases/download/v2.0.7/suichuan-2.0.7-x64.zip) | 退出旧版，完整解压到新目录，运行 `suichuan.exe`，保留同目录的 DLL 和 data 文件夹 |
 
-[本版更新说明](https://github.com/Sincuyang/suichuan/releases/tag/v2.0.5) · [SHA-256 校验值](https://github.com/Sincuyang/suichuan/releases/download/v2.0.5/SHA256SUMS.txt) · [所有历史版本](https://github.com/Sincuyang/suichuan/releases)
+[本版更新说明](https://github.com/Sincuyang/suichuan/releases/tag/v2.0.7) · [SHA-256 校验值](https://github.com/Sincuyang/suichuan/releases/download/v2.0.7/SHA256SUMS.txt) · [所有历史版本](https://github.com/Sincuyang/suichuan/releases)
 
-建议两端一起升级。Android 安装包沿用 GitHub v2.0.3 的开发签名，仅供直接安装体验。如果系统提示签名冲突，请保留原应用和数据，先核对安装包来源。旧款 32 位 Android 设备可从 [v1.2.1](https://github.com/Sincuyang/suichuan/releases/tag/v1.2.1) 下载 ARMv7 版本，该版本不含新版收件箱和后台保护。
+**旧预览版用户**若之前安装了 v2.0.4 本地预览包或文件名含 `preview-upgrade` 的 APK，请用[旧预览版覆盖升级包](https://github.com/Sincuyang/suichuan/releases/download/v2.0.7/suichuan-2.0.7-preview-upgrade-arm64.apk)。两个 APK 功能相同，开发签名不同，仅供直接安装体验。若系统提示签名冲突，请保留原应用和数据，核对安装包来源，勿先卸载或清除数据。
+
+旧款 32 位 Android 设备可从 [v1.2.1](https://github.com/Sincuyang/suichuan/releases/tag/v1.2.1) 下载 ARMv7 版本，该版本不含新版收件箱和后台保护。
 
 ## 第一次发送
 
 1. **配对。** 两台设备连上同一 Wi-Fi 并打开随传。点「配对设备」或「更多 → 配对与单独发送」，一端显示配对码，另一端输入 8 位配对码或用 Android 扫码。自动发现失败时，可在该页面手动输入对方显示的 `IP:端口`。
 2. **选择收件设备。** 回到首页，点「关联设备」、在线数量或「更多 → 共享设备」，勾选要发往的设备。每台发送设备分别设置。临时配对的设备不会自动加入，收到的内容也不会继续转发。
 3. **发送。** 输入文字或点加号添加文件，核对底部「发往」名单后点蓝色箭头。对方离线时，任务先保存在本机。双方重新上线且能连接时再投递，送达前请勿移动或修改原文件。
+
+### 手机能发给电脑，电脑却显示手机离线怎么办？
+
+部分热点、VPN 或多网卡环境只允许一个方向发起连接。v2.0.7 会在网络切换或发现服务中断后重新监听。若首页仍显示「等待连接」，可以点「重新发现设备」，也可以让手机主动连接电脑。双方会先验证已有配对，过程中无需公网中转。
+
+1. 保留原配对，两端打开随传。电脑进入「更多 → 配对与单独发送」，查看顶部当前的 Wi-Fi 地址和端口。重启应用或换网后请重新查看。
+2. 在**手机**上进入同一页面，点「手动输入对方的 IP:端口」，输入**电脑**的完整地址。若已自动连通，可跳过此步。
+3. 电脑首页显示手机在线后，会自动投递仍在排队的文件，无需再次添加。已标为失败的记录可单独重试。
+
+若两个方向都连接超时，请确认双方使用允许设备互访的网络。可换到同一热点再试，或检查 VPN 的局域网访问设置。
 
 ### Windows 拖放发送
 
@@ -79,9 +91,9 @@ flutter build windows --release
 
 每个新构建目录都需要先运行 `flutter pub get`，生成 Android 原生插件注册文件。发布前检查最终 APK 的注册类、存储组件和各个插件的注册标记。模拟存储的 Flutter 测试无法验证这些文件是否已打包。
 
-发布 Android 更新前，使用 Android SDK 的 `apksigner verify --print-certs` 核对安装包签名。GitHub v2.0.3 和 v2.0.5 的签名证书 SHA-256 指纹为 `8fe5873719632079b27345f3d3d0c2605231dd8d53263dd68717354ab4507c09`。下载文件本身的 SHA-256 请查看本版校验值。
+发布 Android 更新前，使用 Android SDK 的 `apksigner verify --print-certs` 核对安装包签名。GitHub v2.0.3、v2.0.5 和 v2.0.7 标准包的签名证书 SHA-256 指纹为 `8fe5873719632079b27345f3d3d0c2605231dd8d53263dd68717354ab4507c09`。下载文件本身的 SHA-256 请查看本版校验值。
 
-局域网直连使用 X25519 配对和 AES-GCM 分块加密。新版两端对 1 MiB 及以上文件协商使用 1 MiB 分块，旧版、较小文件和自托管中转保留 256 KiB 分块。支持时，Windows 和 Android 会调用本机 AES-GCM 实现。
+局域网直连使用 X25519 配对和 AES-GCM 分块加密。新版两端通过 HTTP 直传 1 MiB 及以上文件时协商使用 1 MiB 分块，旧版、较小文件、局域网双向连接和自托管中转使用 256 KiB 分块。支持时，Windows 和 Android 会调用本机 AES-GCM 实现。
 
 运行 `flutter test --no-pub tool/transfer_benchmark.dart -r expanded` 可测本地初始化和 8 MiB 加密回环。脚本预热后测量五次，每次核对接收文件的 SHA-256。结果仅用于本机版本间比较，实际速度取决于设备和网络。
 

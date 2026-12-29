@@ -39,6 +39,38 @@ void main() {
   });
   tearDown(() => controller.dispose());
 
+  testWidgets('有待发文件且对方离线时首页可以直连，取消保留原队列', (tester) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.runAsync(() async {
+      final root = await Directory.systemTemp.createTemp('suichuan-offline-');
+      addTearDown(() => root.delete(recursive: true));
+      await controller.initialize(receiveDirectory: root, discover: false);
+      await store.setMembers({'phone'});
+      final file = await File('${root.path}/pending.apk').writeAsString('test');
+      await controller.addDraftFile(
+        path: file.path,
+        name: 'pending.apk',
+        size: 4,
+      );
+      expect(await controller.enqueueInbox(), isNull);
+    });
+    controller.localAddresses = ['10.0.0.10'];
+    await tester.pumpWidget(
+      MaterialApp(home: AppShell(controller: controller)),
+    );
+    expect(find.text('0/1 在线'), findsOneWidget);
+    expect(find.byTooltip('重新发现设备'), findsOneWidget);
+    await tester.tap(find.text('手动连接'));
+    await tester.pumpAndSettle();
+    expect(find.text('10.0.0.10:${controller.serverPort}'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(store.history.single.status, TransferStatus.queued);
+    expect(tester.takeException(), isNull);
+  });
+
   test('拖入多个文件保留文字，跳过重复、目录和失效路径，确认后才排队', () async {
     final root = await Directory.systemTemp.createTemp('suichuan-drop-');
     addTearDown(() => root.delete(recursive: true));

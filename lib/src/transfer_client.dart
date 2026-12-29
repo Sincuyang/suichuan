@@ -76,9 +76,11 @@ class TransferClient {
 
   final CryptoService crypto;
   final String localDeviceId;
+  int listeningPort = 0;
   final HttpClient _http = HttpClient()
     ..connectionTimeout = const Duration(seconds: 5)
-    ..idleTimeout = const Duration(seconds: 20);
+    ..idleTimeout = const Duration(seconds: 20)
+    ..findProxy = (_) => 'DIRECT';
 
   Future<PairedDevice> pair({
     required DiscoveredDevice target,
@@ -103,7 +105,7 @@ class TransferClient {
         'senderId': localDeviceId,
         'senderName': _localName,
         'senderPlatform': currentPlatform().name,
-        'senderPort': 0,
+        'senderPort': listeningPort,
         'timestamp': DateTime.now().millisecondsSinceEpoch,
       },
       secretKey: pairingKey,
@@ -152,6 +154,52 @@ class TransferClient {
 
   set localName(String value) => _localName = value;
 
+  // One-way UDP discovery is common on hotspots. Tell an already paired
+  // receiver where it can reach us even if it missed our broadcasts.
+  Future<bool> announceTo(TrustedPeer peer, DiscoveredDevice device) async {
+    if (listeningPort == 0) return false;
+    try {
+      final envelope = await crypto.encryptJson(
+        value: {
+          'senderPort': listeningPort,
+          'timestamp': DateTime.now().millisecondsSinceEpoch,
+        },
+        secretKey: await _sessionKey(peer),
+        aad: 'suichuan-presence-v1:$localDeviceId:${peer.id}',
+      );
+      final response = await _requestJson(
+        method: 'POST',
+        uri: _uri(device.address, device.port, '/api/v1/presence'),
+        headers: {'x-device-id': localDeviceId},
+        body: envelope,
+        timeout: const Duration(seconds: 3),
+      );
+      if (response.statusCode != HttpStatus.ok) return false;
+      final reply = jsonDecode(response.text);
+      return reply is Map && reply['duplex'] == true;
+    } on Exception {
+      // Older peers may not support this hint. Normal transfers still work.
+      return false;
+    }
+  }
+
+  Future<bool> canReach(String id, String address, int port) async {
+    try {
+      final result = await _requestJson(
+        method: 'GET',
+        uri: _uri(address, port, '/api/v1/ping'),
+        timeout: const Duration(seconds: 3),
+      );
+      if (result.statusCode != HttpStatus.ok) return false;
+      final reply = jsonDecode(result.text);
+      return reply is Map &&
+          reply['app'] == 'suichuan' &&
+          reply['deviceId'] == id;
+    } on Exception {
+      return false;
+    }
+  }
+
   Future<void> sendText({
     required TrustedPeer peer,
     required String address,
@@ -163,6 +211,7 @@ class TransferClient {
     final envelope = await crypto.encryptJson(
       value: {
         'kind': 'text',
+        'senderPort': listeningPort,
         'transferId': transferId,
         'text': text,
         'timestamp': DateTime.now().millisecondsSinceEpoch,
@@ -220,6 +269,7 @@ class TransferClient {
     final initEnvelope = await crypto.encryptJson(
       value: {
         'kind': 'file',
+        'senderPort': listeningPort,
         'maxChunkSize': lanChunkSize,
         'transferId': transferId,
         'fileName': fileName,

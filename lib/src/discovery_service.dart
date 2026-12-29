@@ -10,6 +10,9 @@ class DiscoveryService {
     required this.name,
     required this.platform,
     required this.onDevice,
+    this.onNetworkChanged,
+    this.bindSocket,
+    this.interfaces = lanInterfaces,
   });
 
   static const int discoveryPort = 47420;
@@ -18,6 +21,9 @@ class DiscoveryService {
   final String deviceId;
   final AppPlatform platform;
   final void Function(DiscoveredDevice device) onDevice;
+  final void Function(List<String> addresses, bool ready)? onNetworkChanged;
+  final Future<RawDatagramSocket> Function()? bindSocket;
+  final Future<List<NetworkInterface>> Function() interfaces;
   String name;
   int _transferPort = 0;
   RawDatagramSocket? _socket;
@@ -26,6 +32,10 @@ class DiscoveryService {
   String? _pairingPublicKey;
   int? _pairingExpiresAt;
   bool _started = false;
+  bool _opening = false;
+  List<String> _addresses = const [];
+  Set<String> _broadcasts = const {};
+  String? _network;
 
   bool get isRunning => _socket != null;
   int get transferPort => _transferPort;
@@ -34,31 +44,113 @@ class DiscoveryService {
     if (_started) return;
     _started = true;
     _transferPort = transferPort;
-    try {
-      _socket = await _bindSocket();
-    } catch (_) {
-      _started = false;
-      rethrow;
-    }
-    final socket = _socket!;
-    socket.broadcastEnabled = true;
-    try {
-      socket.joinMulticast(InternetAddress(multicastAddress));
-    } catch (_) {
-      // Some routers and VPN adapters reject multicast. Broadcast still works.
-    }
-    socket.listen((event) {
-      if (event != RawSocketEvent.read) return;
-      Datagram? datagram;
-      while ((datagram = socket.receive()) != null) {
-        _onDatagram(datagram!);
+    _broadcastTimer = Timer.periodic(const Duration(seconds: 2), (timer) {
+      if (_socket == null || timer.tick % 6 == 0) {
+        unawaited(refresh());
+      } else {
+        _announce();
       }
     });
-    _announce();
-    _broadcastTimer = Timer.periodic(
-      const Duration(seconds: 2),
-      (_) => _announce(),
-    );
+    await refresh();
+  }
+
+  // Keep the timer independent of the UDP socket. Windows can close it when
+  // an adapter disappears, even though the HTTP receiver is still running.
+  Future<void> refresh({bool force = false}) async {
+    if (!_started || _opening) return;
+    _opening = true;
+    try {
+      final adapters = await interfaces();
+      if (!_started) return;
+      final network = adapters
+          .map(
+            (i) =>
+                '${i.index}:${i.addresses.map((a) => "${a.address}/${a.prefixLength}").join(",")}',
+          )
+          .join(';');
+      if (!force && _socket != null && _network == network) {
+        _announce();
+        return;
+      }
+      _network = network;
+      _addresses = [
+        for (final i in adapters)
+          for (final a in i.addresses)
+            if (_usable(a)) a.address,
+      ];
+      _broadcasts = {
+        for (final i in adapters)
+          for (final a in i.addresses)
+            if (_usable(a) &&
+                a.prefixLength > 0 &&
+                a.prefixLength < 31 &&
+                a.broadcast != null)
+              a.broadcast!.address,
+      };
+      final old = _socket;
+      _socket = null;
+      old?.close();
+      final socket = await (bindSocket ?? _bindSocket)();
+      if (!_started) {
+        socket.close();
+        return;
+      }
+      _socket = socket;
+      socket.broadcastEnabled = true;
+      final group = InternetAddress(multicastAddress);
+      var joined = false;
+      for (final adapter in adapters) {
+        try {
+          socket.joinMulticast(group, adapter);
+          joined = true;
+        } on Object {
+          // This adapter may not support multicast.
+        }
+      }
+      if (!joined) {
+        try {
+          socket.joinMulticast(group);
+        } on Object {
+          // Broadcast still works.
+        }
+      }
+      socket.listen(
+        (event) {
+          if (socket != _socket) return;
+          if (event == RawSocketEvent.closed ||
+              event == RawSocketEvent.readClosed) {
+            _lost(socket);
+          } else if (event == RawSocketEvent.read) {
+            try {
+              Datagram? datagram;
+              while ((datagram = socket.receive()) != null) {
+                _onDatagram(datagram!);
+              }
+            } on SocketException {
+              _lost(socket);
+            }
+          }
+        },
+        onError: (Object _) => _lost(socket),
+        onDone: () => _lost(socket),
+      );
+      onNetworkChanged?.call(_addresses, true);
+      _announce();
+    } on Object {
+      final socket = _socket;
+      _socket = null;
+      socket?.close();
+      if (_started) onNetworkChanged?.call(_addresses, false);
+    } finally {
+      _opening = false;
+    }
+  }
+
+  void _lost(RawDatagramSocket socket) {
+    if (!identical(socket, _socket)) return;
+    _socket = null;
+    socket.close();
+    if (_started) onNetworkChanged?.call(_addresses, false);
   }
 
   Future<RawDatagramSocket> _bindSocket() async {
@@ -118,16 +210,42 @@ class DiscoveryService {
         'pairingExpiresAt': _pairingExpiresAt,
       }),
     );
-    try {
-      socket.send(message, InternetAddress('255.255.255.255'), discoveryPort);
-    } catch (_) {}
-    try {
-      socket.send(
-        message,
-        InternetAddress(multicastAddress),
-        discoveryPort,
-      );
-    } catch (_) {}
+    var sent = false;
+    void send(String target) {
+      try {
+        if (socket.send(message, InternetAddress(target), discoveryPort) > 0) {
+          sent = true;
+        }
+      } on Object {
+        // Try the other interface before recycling a broken socket.
+      }
+    }
+
+    for (final target in _broadcasts) {
+      send(target);
+    }
+    if (!sent) send('255.255.255.255');
+    var scoped = false;
+    if (Platform.isWindows) {
+      for (final address in _addresses) {
+        try {
+          // Winsock IP_MULTICAST_IF (ws2ipdef.h) takes a network-order IPv4 address.
+          socket.setRawOption(
+            RawSocketOption(
+              RawSocketOption.levelIPv4,
+              9,
+              InternetAddress(address).rawAddress,
+            ),
+          );
+          scoped = true;
+          send(multicastAddress);
+        } on Object {
+          // An adapter may have disappeared since the last network refresh.
+        }
+      }
+    }
+    if (!scoped) send(multicastAddress);
+    if (!sent) _lost(socket);
   }
 
   void _onDatagram(Datagram datagram) {
@@ -162,35 +280,45 @@ class DiscoveryService {
   }
 
   Future<void> stop() async {
+    _started = false;
     _broadcastTimer?.cancel();
     _broadcastTimer = null;
     _socket?.close();
     _socket = null;
-    _started = false;
   }
 }
 
-Future<List<String>> localIpv4Addresses() async {
+bool _usable(InternetAddress a) =>
+    a.type == InternetAddressType.IPv4 && !a.isLoopback && !a.isLinkLocal;
+
+int _priority(NetworkInterface adapter) {
+  final name = adapter.name.toLowerCase();
+  if (RegExp(r'vmware|vmnet|virtualbox|vethernet|hyper-v|loopback')
+      .hasMatch(name)) {
+    return 2;
+  }
+  if (RegExp(r'wi-?fi|wlan|无线|^en0').hasMatch(name)) return 0;
+  return 1;
+}
+
+List<NetworkInterface> preferredInterfaces(List<NetworkInterface> interfaces) {
+  final available = interfaces.where((i) => i.addresses.any(_usable)).toList();
+  available.sort((a, b) {
+    final priority = _priority(a).compareTo(_priority(b));
+    return priority == 0 ? a.index.compareTo(b.index) : priority;
+  });
+  final physical = available.where((i) => _priority(i) != 2).toList();
+  return physical.isEmpty ? available : physical;
+}
+
+Future<List<NetworkInterface>> lanInterfaces() async {
   try {
-    final interfaces = await NetworkInterface.list(
-      type: InternetAddressType.IPv4,
-      includeLoopback: false,
+    return preferredInterfaces(
+      await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+        includeLoopback: false,
+      ),
     );
-    final addresses = <String>[];
-    for (final interface in interfaces) {
-      for (final address in interface.addresses) {
-        if (!address.isLoopback && !address.isLinkLocal) {
-          addresses.add(address.address);
-        }
-      }
-    }
-    addresses.sort((a, b) {
-      final aPrivate = a.startsWith('192.168.') || a.startsWith('10.');
-      final bPrivate = b.startsWith('192.168.') || b.startsWith('10.');
-      if (aPrivate == bPrivate) return a.compareTo(b);
-      return aPrivate ? -1 : 1;
-    });
-    return addresses;
   } catch (_) {
     return [];
   }

@@ -14,6 +14,8 @@ import 'persistent_store.dart';
 import 'transfer_client.dart';
 import 'transfer_server.dart';
 
+part 'local_channel.dart';
+
 enum RelayStatus { disabled, connecting, connected, reconnecting, error }
 
 class RelayPresenceDevice {
@@ -109,6 +111,7 @@ class RelayService extends ChangeNotifier {
   RelayStatus _status = RelayStatus.disabled;
   String? _lastError;
   WebSocket? _socket;
+  TrustedPeer? _localPeer;
   StreamSubscription<dynamic>? _subscription;
   Completer<void>? _registered;
   Completer<void>? _socketDone;
@@ -861,8 +864,10 @@ class RelayService extends ChangeNotifier {
         await _ensureConnected();
         return await _requestOnce(peer, kind, payload);
       } on RelayUnavailable catch (error) {
+        if (_localPeer != null) throw const ProtocolException('局域网连接中断，请重新连接');
         lastError = error;
       } on _RelayRequestTimeout catch (error) {
+        if (_localPeer != null) throw const ProtocolException('局域网连接超时，请重新连接');
         lastError = error;
       }
       if (job != null) await job.checkpoint();
@@ -1199,6 +1204,7 @@ class RelayService extends ChangeNotifier {
   }
 
   Future<void> _waitConnected(TransferJob job) async {
+    if (_localPeer != null && !isConnected) throw const RelayUnavailable();
     final deadline = DateTime.now().add(const Duration(seconds: 60));
     while (!isConnected && DateTime.now().isBefore(deadline)) {
       await job.checkpoint();
@@ -1208,6 +1214,9 @@ class RelayService extends ChangeNotifier {
   }
 
   void _sendRelay(String to, Map<String, dynamic> message) {
+    if (_localPeer != null && to != _localPeer!.id) {
+      throw const RelayUnavailable();
+    }
     _sendJson({'type': 'relay', 'to': to, 'message': message});
   }
 
@@ -1300,7 +1309,9 @@ class RelayService extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
+    _status = RelayStatus.disabled;
     _wanted = false;
     _generation++;
     _reconnectTimer?.cancel();
@@ -1308,7 +1319,11 @@ class RelayService extends ChangeNotifier {
     unawaited(_subscription?.cancel() ?? Future.value());
     unawaited(_socket?.close() ?? Future.value());
     for (final pending in _uploads.values) {
-      unawaited(pending.file.close().catchError((_) {}));
+      if (_localPeer != null && !pending.writing) {
+        unawaited(_endLocalUpload(pending));
+      } else {
+        unawaited(pending.file.close().catchError((_) {}));
+      }
     }
     _uploads.clear();
     super.dispose();

@@ -7,6 +7,7 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import 'app_controller.dart';
+import 'manual_connection.dart';
 import 'models.dart';
 import 'relay_service.dart';
 import 'ui_helpers.dart';
@@ -392,104 +393,7 @@ class _TransferViewState extends State<TransferView> {
     );
   }
 
-  Future<void> _manualConnect() async {
-    final addressController = TextEditingController();
-    var busy = false;
-    var connected = false;
-    String? error;
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: const Text('手动连接另一台设备'),
-          content: SizedBox(
-            width: 410,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  '在另一台随传顶部查看它的地址，然后按“IP:端口”填写。无需等待自动发现，适合手机热点或广播被拦截的网络。',
-                  style: TextStyle(color: muted, height: 1.5),
-                ),
-                const SizedBox(height: 14),
-                TextField(
-                  controller: addressController,
-                  autofocus: true,
-                  enabled: !busy,
-                  keyboardType: TextInputType.url,
-                  autocorrect: false,
-                  decoration: InputDecoration(
-                    hintText: '10.182.191.154:62089',
-                    errorText: error,
-                    prefixIcon: const Icon(Icons.lan_outlined),
-                  ),
-                  onSubmitted: (value) async {
-                    if (busy) return;
-                    setDialogState(() {
-                      busy = true;
-                      error = null;
-                    });
-                    final result = await controller.connectManualAddress(value);
-                    if (!dialogContext.mounted) return;
-                    if (result == null) {
-                      connected = true;
-                      Navigator.pop(dialogContext);
-                    } else {
-                      setDialogState(() {
-                        busy = false;
-                        error = result;
-                      });
-                    }
-                  },
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: busy ? null : () => Navigator.pop(dialogContext),
-              child: const Text('取消'),
-            ),
-            FilledButton.icon(
-              onPressed: busy
-                  ? null
-                  : () async {
-                      setDialogState(() {
-                        busy = true;
-                        error = null;
-                      });
-                      final result = await controller.connectManualAddress(
-                        addressController.text,
-                      );
-                      if (!dialogContext.mounted) return;
-                      if (result == null) {
-                        connected = true;
-                        Navigator.pop(dialogContext);
-                      } else {
-                        setDialogState(() {
-                          busy = false;
-                          error = result;
-                        });
-                      }
-                    },
-              icon: busy
-                  ? const SizedBox.square(
-                      dimension: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.link_rounded),
-              label: const Text('连接'),
-            ),
-          ],
-        ),
-      ),
-    );
-    addressController.dispose();
-    if (mounted && connected) {
-      showMessage(context, '已找到设备；若尚未配对，请点选设备并输入对方配对码');
-    }
-  }
+  Future<void> _manualConnect() => showManualConnection(context, controller);
 
   Future<void> _deviceTap(DiscoveredDevice device) async {
     if (controller.store.peerById(device.id) != null) {

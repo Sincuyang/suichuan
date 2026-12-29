@@ -6,6 +6,7 @@ import 'package:open_filex/open_filex.dart';
 
 import 'app_controller.dart';
 import 'file_actions.dart';
+import 'manual_connection.dart';
 import 'models.dart';
 import 'ui_helpers.dart';
 
@@ -178,6 +179,9 @@ class _InboxState extends State<InboxView> {
     }
     final members = c.store.members;
     final online = members.where(c.isOnline).length;
+    final waiting = c.store.history.any(
+      (r) => r.status == TransferStatus.queued && !c.isOnline(r.peerId),
+    );
     final days = c.store.poolRetentionDays;
     final query = _search.text.trim().toLowerCase();
     final groups = <String, List<TransferRecord>>{};
@@ -428,7 +432,48 @@ class _InboxState extends State<InboxView> {
                       style: TextStyle(color: muted, fontSize: 13),
                     ),
                   ),
-                if (c.initializationError != null)
+                if (waiting && c.serverPort > 0)
+                  Container(
+                    margin: EdgeInsets.symmetric(horizontal: pad, vertical: 4),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: mint,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            c.initializationError == null
+                                ? '正在等待设备上线'
+                                : '正在恢复设备发现',
+                            style: const TextStyle(color: ink, fontSize: 13),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: '重新发现设备',
+                          onPressed: () async {
+                            await c.restartDiscovery();
+                            if (context.mounted) {
+                              showMessage(
+                                context,
+                                c.initializationError ?? '已刷新，仍未上线可手动连接',
+                              );
+                            }
+                          },
+                          icon: const Icon(Icons.refresh, color: teal),
+                        ),
+                        TextButton(
+                          onPressed: () => showManualConnection(context, c),
+                          child: const Text('手动连接'),
+                        ),
+                      ],
+                    ),
+                  )
+                else if (c.initializationError != null)
                   TextButton(
                     onPressed: widget.devices,
                     child: const Text('自动发现不可用，查看连接设置'),
