@@ -2,14 +2,16 @@
 
 在 Android 手机、平板和 Windows 电脑之间传文字、照片、视频和大文件。无需注册或登录，同一 Wi-Fi 下配对后就能直传。收发内容集中在一个可搜索的收件箱，临时文件到期自动清理。
 
-## 下载 v2.0.2
+## 下载 v2.0.3
+
+> **Android 启动修复**　如果 v2.0.2 一直显示「正在准备局域网传输」，请下载下方 APK 直接覆盖安装。请勿先卸载或清除应用数据。修复版恢复了缺失的本地存储等插件注册。
 
 | 设备 | 下载 | 安装方式 |
 | --- | --- | --- |
-| Android 7.0 及以上，ARM64 | [下载 APK · 24.7 MiB](https://github.com/Sincuyang/suichuan/releases/download/v2.0.2/suichuan-2.0.2-arm64.apk) | 打开 APK 安装。使用此前同签名版本的用户可直接更新 |
-| Windows x64 | [下载 ZIP · 12.4 MiB](https://github.com/Sincuyang/suichuan/releases/download/v2.0.2/suichuan-2.0.2-x64.zip) | 完整解压到新目录，运行 `suichuan.exe`，保留同目录的 DLL 和 data 文件夹 |
+| Android 7.0 及以上，ARM64 | [下载 APK · 25.2 MiB](https://github.com/Sincuyang/suichuan/releases/download/v2.0.3/suichuan-2.0.3-arm64.apk) | 打开 APK 安装。使用此前同签名版本的用户可直接更新 |
+| Windows x64 | [下载 ZIP · 12.4 MiB](https://github.com/Sincuyang/suichuan/releases/download/v2.0.3/suichuan-2.0.3-x64.zip) | 完整解压到新目录，运行 `suichuan.exe`，保留同目录的 DLL 和 data 文件夹 |
 
-[本版更新说明](https://github.com/Sincuyang/suichuan/releases/tag/v2.0.2) · [SHA-256 校验值](https://github.com/Sincuyang/suichuan/releases/download/v2.0.2/SHA256SUMS.txt) · [所有历史版本](https://github.com/Sincuyang/suichuan/releases)
+[本版更新说明](https://github.com/Sincuyang/suichuan/releases/tag/v2.0.3) · [SHA-256 校验值](https://github.com/Sincuyang/suichuan/releases/download/v2.0.3/SHA256SUMS.txt) · [所有历史版本](https://github.com/Sincuyang/suichuan/releases)
 
 建议两端一起升级。本版 Android 安装包沿用开发签名，仅供直接安装体验。旧款 32 位 Android 设备可从 [v1.2.1](https://github.com/Sincuyang/suichuan/releases/tag/v1.2.1) 下载 ARMv7 版本，该版本不含新版收件箱和后台保护。
 
@@ -60,8 +62,11 @@ flutter pub get
 dart analyze lib test tool
 flutter test
 flutter build apk --release --target-platform android-arm64 --split-per-abi
+dart run tool/verify_android_apk.dart build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
 flutter build windows --release
 ```
+
+每个新构建目录都需要先运行 `flutter pub get`，生成 Android 原生插件注册文件。发布前检查最终 APK 的注册类、存储组件和各个插件的注册标记。模拟存储的 Flutter 测试无法验证这些文件是否已打包。
 
 局域网直连使用 X25519 配对和 AES-GCM 分块加密。新版两端对 1 MiB 及以上文件协商使用 1 MiB 分块，旧版、较小文件和自托管中转保留 256 KiB 分块。支持时，Windows 和 Android 会调用本机 AES-GCM 实现。
 

@@ -47,3 +47,20 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+// A clean staging directory can have cached Dart dependencies but no native
+// registrant. In that case a --no-pub build would produce an unusable APK.
+val verifyFlutterPlugins = tasks.register("verifyFlutterPlugins") {
+    val registrant = layout.projectDirectory.file(
+        "src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java"
+    ).asFile
+    inputs.file(registrant).optional()
+    doLast {
+        check(registrant.isFile && registrant.readText().contains("io.flutter.plugins.sharedpreferences.SharedPreferencesPlugin(")) {
+            "Missing Android storage plugin registration. Run flutter pub get in this build directory before compiling."
+        }
+    }
+}
+tasks.named("preBuild") {
+    dependsOn(verifyFlutterPlugins)
+}

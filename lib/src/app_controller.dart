@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart'
+    show MissingPluginException, PlatformException;
 import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -59,6 +61,7 @@ class AppController extends ChangeNotifier {
   Timer? _poolTimer;
   bool _draining = false;
   bool _initialized = false;
+  bool _starting = false;
   bool _disposed = false;
   String? _initializationError;
   List<String> localAddresses = [];
@@ -101,8 +104,26 @@ class AppController extends ChangeNotifier {
     Directory? receiveDirectory,
     bool discover = true,
   }) async {
-    if (_initialized) return;
-    await store.load();
+    if (_initialized || _starting || _disposed) return;
+    _starting = true;
+    _initializationError = null;
+    notifyListeners();
+    try {
+      await store.load();
+    } catch (error) {
+      _initializationError = switch (error) {
+        TimeoutException() => '读取本机数据超时，请重试。无需清除应用数据。',
+        MissingPluginException() || PlatformException(code: 'channel-error') =>
+          '无法连接本机存储组件，请覆盖安装最新版随传。请勿卸载或清除数据。',
+        FormatException() ||
+        TypeError() ||
+        StateError() => '无法读取已有的本机记录。请保留应用数据并反馈此问题。',
+        _ => '本机数据暂时不可用，请检查剩余存储空间后重试。',
+      };
+      _starting = false;
+      if (!_disposed) notifyListeners();
+      return;
+    }
     if (_disposed) return;
     if (Platform.isAndroid) {
       _guard = TransferGuard(store, _storeChanged)..attach();
@@ -196,6 +217,7 @@ class AppController extends ChangeNotifier {
       (_) => unawaited(cleanupExpiredPool()),
     );
     _initialized = true;
+    _starting = false;
     if (!_disposed) notifyListeners();
     await cleanupExpiredPool(notify: false);
     unawaited(drainOutbox());

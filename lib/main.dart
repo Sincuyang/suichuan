@@ -21,6 +21,7 @@ void main() {
 
 Future<void> _bootstrap(AppController controller) async {
   await controller.initialize();
+  if (!controller.initialized) return;
   await ShareBridge.initialize(
     (text, files) => controller.acceptSharedPayload(text: text, files: files),
   );
@@ -45,7 +46,10 @@ class SuichuanApp extends StatelessWidget {
         listenable: controller,
         builder: (context, _) => controller.store.loaded
             ? AppShell(controller: controller)
-            : _LaunchScreen(error: controller.initializationError),
+            : _LaunchScreen(
+                error: controller.initializationError,
+                retry: () => unawaited(_bootstrap(controller)),
+              ),
       ),
     );
   }
@@ -158,56 +162,63 @@ ThemeData _theme() {
 }
 
 class _LaunchScreen extends StatelessWidget {
-  const _LaunchScreen({this.error});
+  const _LaunchScreen({required this.retry, this.error});
 
   final String? error;
+  final VoidCallback retry;
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: cream,
       body: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 68,
-              height: 68,
-              decoration: BoxDecoration(
-                color: teal,
-                borderRadius: BorderRadius.circular(22),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 68,
+                height: 68,
+                decoration: BoxDecoration(
+                  color: teal,
+                  borderRadius: BorderRadius.circular(22),
+                ),
+                child: const Icon(
+                  Icons.swap_horiz_rounded,
+                  color: Colors.white,
+                  size: 42,
+                ),
               ),
-              child: const Icon(
-                Icons.swap_horiz_rounded,
-                color: Colors.white,
-                size: 42,
+              const SizedBox(height: 18),
+              const Text(
+                '随传',
+                style: TextStyle(
+                  color: ink,
+                  fontSize: 28,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: -1,
+                ),
               ),
-            ),
-            const SizedBox(height: 18),
-            const Text(
-              '随传',
-              style: TextStyle(
-                color: ink,
-                fontSize: 28,
-                fontWeight: FontWeight.w700,
-                letterSpacing: -1,
+              const SizedBox(height: 8),
+              Text(
+                error ?? '正在打开收件箱…',
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: muted),
               ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              error ?? '正在准备局域网传输…',
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: muted),
-            ),
-            if (error == null) ...[
-              const SizedBox(height: 22),
-              const SizedBox(
-                width: 24,
-                height: 24,
-                child: CircularProgressIndicator(strokeWidth: 2.5),
-              ),
+              if (error == null) ...[
+                const SizedBox(height: 22),
+                const SizedBox(
+                  width: 24,
+                  height: 24,
+                  child: CircularProgressIndicator(strokeWidth: 2.5),
+                ),
+              ] else ...[
+                const SizedBox(height: 20),
+                FilledButton(onPressed: retry, child: const Text('重新尝试')),
+              ],
             ],
-          ],
+          ),
         ),
       ),
     );

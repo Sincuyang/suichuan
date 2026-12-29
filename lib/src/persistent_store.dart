@@ -9,10 +9,15 @@ import 'crypto_service.dart';
 import 'models.dart';
 
 class PersistentStore extends ChangeNotifier {
-  PersistentStore(this.crypto, {this.keyPrefix = 'suichuan'});
+  PersistentStore(
+    this.crypto, {
+    this.keyPrefix = 'suichuan',
+    this.openPreferences = SharedPreferences.getInstance,
+  });
 
   final CryptoService crypto;
   final String keyPrefix;
+  final Future<SharedPreferences> Function() openPreferences;
 
   late SharedPreferences _preferences;
   late DeviceIdentity identity;
@@ -58,16 +63,18 @@ class PersistentStore extends ChangeNotifier {
   String _key(String suffix) => '$keyPrefix.$suffix';
 
   Future<void> load() async {
-    _preferences = await SharedPreferences.getInstance();
+    // Bound each platform call, so a late response cannot restart a timed-out
+    // load and overwrite state after a successful retry.
+    const timeout = Duration(seconds: 10);
+    _preferences = await openPreferences().timeout(timeout);
     final firstUse = _preferences.getInt(_key('inboxStarted'));
     inboxStarted = DateTime.fromMillisecondsSinceEpoch(
       firstUse ?? DateTime.now().millisecondsSinceEpoch,
     );
     if (firstUse == null) {
-      await _preferences.setInt(
-        _key('inboxStarted'),
-        inboxStarted.millisecondsSinceEpoch,
-      );
+      await _preferences
+          .setInt(_key('inboxStarted'), inboxStarted.millisecondsSinceEpoch)
+          .timeout(timeout);
     }
     final identityJson = _preferences.getString(_key('identity'));
     if (identityJson == null) {
@@ -77,7 +84,7 @@ class PersistentStore extends ChangeNotifier {
         platform: currentPlatform(),
         publicKey: '',
       );
-      await _persistIdentity();
+      await _persistIdentity().timeout(timeout);
     } else {
       identity = DeviceIdentity.fromJson(
         jsonDecode(identityJson) as Map<String, dynamic>,
@@ -103,7 +110,9 @@ class PersistentStore extends ChangeNotifier {
     final savedDays = _preferences.getInt(_key('poolRetentionDays'));
     _poolRetentionDays = savedDays ?? (identityJson == null ? 3 : 7);
     if (savedDays == null) {
-      await _preferences.setInt(_key('poolRetentionDays'), _poolRetentionDays);
+      await _preferences
+          .setInt(_key('poolRetentionDays'), _poolRetentionDays)
+          .timeout(timeout);
     }
     var interrupted = false;
     for (var index = 0; index < _history.length; index++) {
@@ -147,13 +156,15 @@ class PersistentStore extends ChangeNotifier {
     _relayAuthKey = _preferences.getString(_key('relayAuthKey')) ?? '';
     if (_relayAuthKey.isEmpty) {
       _relayAuthKey = base64.encode(crypto.randomBytes(32));
-      await _preferences.setString(_key('relayAuthKey'), _relayAuthKey);
+      await _preferences
+          .setString(_key('relayAuthKey'), _relayAuthKey)
+          .timeout(timeout);
     }
     _relayUrl =
         _preferences.getString(_key('relayUrl')) ??
         const String.fromEnvironment('SUICHUAN_RELAY_URL', defaultValue: '');
+    if (interrupted) await _persistHistory().timeout(timeout);
     _loaded = true;
-    if (interrupted) await _persistHistory();
     notifyListeners();
   }
 
